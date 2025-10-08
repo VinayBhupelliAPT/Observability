@@ -1,0 +1,80 @@
+package telemetry
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	semconv "go.opentelemetry.io/otel/semconv/v1.21.0"
+)
+
+// TracerProvider holds the global tracer provider
+var TracerProvider *sdktrace.TracerProvider
+
+// InitTracing initializes OpenTelemetry tracing with stdout exporter
+// This prints traces to the console for learning purposes
+func InitTracing(serviceName, serviceVersion string) error {
+	ctx := context.Background()
+
+	// Step 1: Create stdout exporter
+	// This will print traces to the console in JSON format
+	exporter, err := stdouttrace.New(
+		stdouttrace.WithPrettyPrint(), // Makes JSON output readable
+	)
+	if err != nil {
+		return fmt.Errorf("failed to create stdout exporter: %w", err)
+	}
+
+	// Step 2: Create resource with service information
+	// Resource describes what service is generating the traces
+	res, err := resource.New(ctx,
+		resource.WithAttributes(
+			// Service name - identifies your service
+			semconv.ServiceName(serviceName),
+			// Service version - tracks which version
+			semconv.ServiceVersion(serviceVersion),
+		),
+	)
+	if err != nil {
+		return fmt.Errorf("failed to create resource: %w", err)
+	}
+
+	// Step 3: Create TracerProvider
+	// This is the factory for creating tracers
+	TracerProvider = sdktrace.NewTracerProvider(
+		// WithBatcher: Batches spans before exporting (more efficient)
+		// Collects multiple spans and exports them together
+		sdktrace.WithBatcher(exporter),
+
+		// WithResource: Adds service metadata to all spans
+		sdktrace.WithResource(res),
+
+		// WithSampler: Decides which traces to record
+		// AlwaysSample means record everything (good for learning)
+		// In production, you'd use probabilistic sampling
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+	)
+
+	// Step 4: Set as global TracerProvider
+	// This allows you to get tracers anywhere with otel.Tracer()
+	otel.SetTracerProvider(TracerProvider)
+
+	log.Printf("✅ Tracing initialized for service: %s (version: %s)", serviceName, serviceVersion)
+	log.Println("📊 Traces will be printed to console (stdout)")
+
+	return nil
+}
+
+// Shutdown gracefully shuts down the tracer provider
+// Call this when your application is shutting down
+func Shutdown(ctx context.Context) error {
+	if TracerProvider != nil {
+		log.Println("🛑 Shutting down tracer provider...")
+		return TracerProvider.Shutdown(ctx)
+	}
+	return nil
+}

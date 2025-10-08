@@ -1,0 +1,48 @@
+# Docker Compose for Observability Project
+# 
+# Phase 1: PostgreSQL for order storage
+# Phase 3+: Will add Prometheus, Tempo, Loki, Grafana, OTel Collector
+#
+# To run in Phase 1:
+#   1. docker-compose up -d (start PostgreSQL)
+#   2. Terminal 1: go run services/api/main.go
+#   3. Terminal 2: go run services/inventory/main.go
+#   4. Terminal 3: go run services/payment/main.go
+
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15-alpine
+    container_name: observability-postgres
+    environment:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: admin123
+      POSTGRES_DB: orders_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin -d orders_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Future services will be added in later phases:
+  # - prometheus (Phase 3)
+  # - tempo (Phase 4)
+  # - loki (Phase 5)
+  # - promtail (Phase 5)
+  # - grafana (Phase 6)
+  # - otel-collector (Phase 4)
+
+volumes:
+  postgres-data:
+
+networks:
+  default:
+    name: observability-network
+
