@@ -206,6 +206,7 @@ go get go.opentelemetry.io/otel/semconv/v1.21.0
 - Initialize TracerProvider (the factory for creating traces)
 - Use stdout exporter to print traces to console
 - Add resource attributes (service name, version)
+- **Configure text map propagator for trace context propagation** (CRITICAL!)
 - Provide shutdown function for graceful cleanup
 
 **What is TracerProvider?**
@@ -235,6 +236,15 @@ tracerProvider := trace.NewTracerProvider(
 
 // 4. Set as global provider
 otel.SetTracerProvider(tracerProvider)
+
+// 5. Set global propagator (CRITICAL for distributed tracing!)
+// Without this, trace context won't propagate between services
+otel.SetTextMapPropagator(
+    propagation.NewCompositeTextMapPropagator(
+        propagation.TraceContext{},  // W3C Trace Context (traceparent header)
+        propagation.Baggage{},       // W3C Baggage (for metadata)
+    ),
+)
 ```
 
 **Why stdout exporter first?**
@@ -242,6 +252,13 @@ otel.SetTracerProvider(tracerProvider)
 - No infrastructure needed (no Tempo yet)
 - Easy to understand what's happening
 - Great for learning and debugging
+
+**⚠️ CRITICAL: Text Map Propagator**
+- **Must be set** for distributed tracing to work
+- Without it: Each service gets a different TraceID (broken tracing!)
+- With it: All services in a request share the same TraceID
+- Injects/extracts `traceparent` HTTP header automatically
+- W3C Trace Context standard format: `00-{trace-id}-{parent-span-id}-{flags}`
 
 ---
 
@@ -306,14 +323,27 @@ if err != nil {
 
 **What is Context Propagation?**
 - Passes TraceID and SpanID between services via HTTP headers
-- Header: `traceparent: 00-{trace-id}-{span-id}-01`
+- Header format: `traceparent: 00-{trace-id}-{parent-span-id}-{flags}`
+- Example: `traceparent: 00-4a8f2b3c1d5e6f7a...-1234567890abcdef-01`
 - Ensures all spans belong to the same trace
+- **Requires global propagator to be set** (done in Task 2.2)
 
-**Code Pattern:**
+**How It Works:**
 
-For HTTP **Server** (receiving requests):
+1. **Setup (Task 2.2):**
 ```go
-// Wrap handler with otelhttp
+// In tracing.go - enables propagation globally
+otel.SetTextMapPropagator(
+    propagation.NewCompositeTextMapPropagator(
+        propagation.TraceContext{},  // W3C standard
+        propagation.Baggage{},
+    ),
+)
+```
+
+2. **HTTP Server** (receiving requests):
+```go
+// Wrap handler with otelhttp - auto-extracts traceparent header
 handler := otelhttp.NewHandler(
     http.HandlerFunc(createOrder),
     "POST /orders",  // Operation name
@@ -321,23 +351,28 @@ handler := otelhttp.NewHandler(
 http.Handle("/orders", handler)
 ```
 
-For HTTP **Client** (making requests):
+3. **HTTP Client** (making requests):
 ```go
-// Create client with otelhttp transport
+// Create client with otelhttp transport - auto-injects traceparent header
 client := &http.Client{
     Transport: otelhttp.NewTransport(http.DefaultTransport),
 }
 
-// Make request (context propagates automatically!)
+// Make request with context (propagation happens automatically!)
 req, _ := http.NewRequestWithContext(ctx, "POST", url, body)
 resp, _ := client.Do(req)
 ```
 
 **Why use otelhttp?**
 - Automatically creates spans for every HTTP request
-- Propagates context between services
+- **Propagates context between services via traceparent header**
 - Captures HTTP metadata (status code, method, URL)
+- Works seamlessly with the global propagator
 - Less code to write!
+
+**⚠️ Common Issue:**
+- If you see different TraceIDs in different services → propagator not set!
+- Solution: Ensure `otel.SetTextMapPropagator()` is called in Task 2.2
 
 ---
 
@@ -417,9 +452,10 @@ TraceID: abc123
 
 By end of Phase 2, you'll have:
 - ✅ TracerProvider initialized in all services
+- ✅ **Global text map propagator configured (critical for distributed tracing!)**
 - ✅ Manual spans for key operations
 - ✅ HTTP auto-instrumentation for all requests
-- ✅ Trace context propagation between services
+- ✅ Trace context propagation between services (same TraceID across all services)
 - ✅ Complete traces printed to console
 - ✅ Understanding of spans, traces, and context propagation
 
@@ -439,112 +475,670 @@ By end of Phase 2, you'll have:
 | **Tracer** | Creates spans | `tracer.Start(ctx, "operation")` |
 | **TracerProvider** | Creates tracers | Configured once at startup |
 | **Exporter** | Sends traces somewhere | stdout (console), OTLP (Tempo later) |
+| **Propagator** | Propagates trace context | W3C Trace Context (traceparent header) |
 | **Resource** | Service metadata | service.name, service.version |
 | **Context** | Carries trace info | Passed through function calls |
 | **Attributes** | Metadata on spans | order.id, product, amount |
+| **traceparent** | HTTP header for propagation | `00-{trace-id}-{span-id}-{flags}` |
 
 ---
 
 ## Phase 3: Metrics with Prometheus (Week 3)
 
 ### Goal
-Implement custom metrics and export to Prometheus.
+Implement **custom metrics** (counters, gauges, histograms) and export to Prometheus. Learn how to measure and track application performance and business metrics.
+
+### Key Concepts You'll Learn
+
+**What are Metrics?**
+- Numerical measurements over time
+- Answer questions like "how many?" and "how long?"
+- Examples: total requests, current inventory, request duration
+- Aggregated data (unlike traces which track individual requests)
+
+**What is a Meter?**
+- Creates metrics (counters, gauges, histograms)
+- Like Tracer for traces, Meter for metrics
+- Get from MeterProvider
+
+**What is MeterProvider?**
+- Factory that creates Meters
+- Configured once at application startup
+- Handles exporting metrics to backends (Prometheus)
+- Similar to TracerProvider but for metrics
+
+**What is Prometheus?**
+- Time-series database for metrics
+- Scrapes metrics from `/metrics` endpoint
+- Powerful query language (PromQL)
+- Built for monitoring and alerting
+
+**Why Metrics After Tracing?**
+- Traces show WHAT happened (detailed flow)
+- Metrics show HOW MANY and HOW LONG (aggregated data)
+- Together: Complete observability!
+
+---
+
+### Metric Types Explained
+
+#### 1. **Counter** (Only Goes Up)
+- Counts events that happen
+- Never decreases (except on restart)
+- **Cumulative total** - always adds up (50 → 150 → 175...)
+- Examples: total requests, total errors, total orders
+- Use for: "How many X happened?"
+
+**⚠️ IMPORTANT - How to Read Counters:**
+- Counter value itself is **cumulative** (total since start)
+- To get "requests in last N minutes", use PromQL functions:
+  - `increase(metric[5m])` - How many NEW requests in last 5 minutes
+  - `rate(metric[5m])` - Requests per second (average over 5 minutes)
+
+**Example:**
+- 9:00 AM: 50 requests → Counter = **50**
+- 9:05 AM: 100 MORE requests → Counter = **150** (cumulative)
+- 9:10 AM: 25 MORE requests → Counter = **175** (cumulative)
+
+**To see "100 requests at 9:05 AM":**
+```promql
+increase(orders_total[5m])  # Returns 100 (new requests in that window)
+```
+
+#### 2. **Gauge** (Goes Up and Down)
+- Current value of something
+- Can increase or decrease
+- Examples: current inventory, active connections, memory usage
+- Use for: "What is the current value of X?"
+
+#### 3. **Histogram** (Distribution of Values)
+- Tracks distribution of values in buckets
+- Automatically provides: count, sum, percentiles
+- Examples: request duration, response size, order amount
+- Use for: "How long does X take?" or "What's the distribution of X?"
+
+---
 
 ### Tasks
 
 #### Task 3.1: Install Prometheus Dependencies
+
 ```bash
+# Prometheus exporter for OpenTelemetry
 go get go.opentelemetry.io/otel/exporters/prometheus
+
+# Prometheus client (for additional functionality)
 go get github.com/prometheus/client_golang/prometheus
 go get github.com/prometheus/client_golang/prometheus/promhttp
+
+# Metric API
+go get go.opentelemetry.io/otel/metric
 ```
 
+**What Each Package Does:**
+
+| Package | Purpose | Why We Need It |
+|---------|---------|----------------|
+| `go.opentelemetry.io/otel/exporters/prometheus` | Prometheus exporter | Exposes metrics in Prometheus format |
+| `go.opentelemetry.io/otel/metric` | Metric API | Provides `Meter`, `Counter`, `Histogram`, etc. |
+| `github.com/prometheus/client_golang/prometheus` | Prometheus client | Additional Prometheus functionality |
+| `github.com/prometheus/client_golang/prometheus/promhttp` | HTTP handler | Serves `/metrics` endpoint |
+
+---
+
 #### Task 3.2: Setup Prometheus Exporter
+
 **File**: `services/shared/telemetry/metrics.go`
 
 **Functionality:**
-- Replace stdout exporter with Prometheus exporter
+- Initialize MeterProvider with Prometheus exporter
 - Expose `/metrics` endpoint on each service
 - Configure metric readers
+- Keep tracing (don't replace, add to it!)
+
+**What is MeterProvider?**
+- One per application (like TracerProvider)
+- Configured with:
+  - **Exporter**: Prometheus exporter (serves /metrics endpoint)
+  - **Reader**: Pulls metrics from instruments
+  - **Resource**: Service metadata (name, version)
+
+**Code Structure:**
+```go
+// 1. Create Prometheus exporter
+exporter, err := prometheus.New()
+
+// 2. Create MeterProvider
+meterProvider := metric.NewMeterProvider(
+    metric.WithReader(exporter),        // Prometheus pulls metrics
+    metric.WithResource(resource),      // Service metadata
+)
+
+// 3. Set as global provider
+otel.SetMeterProvider(meterProvider)
+
+// 4. Expose /metrics endpoint
+http.Handle("/metrics", promhttp.Handler())
+```
+
+**Why Prometheus exporter?**
+- Prometheus scrapes `/metrics` endpoint
+- Metrics exposed in Prometheus format
+- No push needed - Prometheus pulls
+- Standard monitoring approach
+
+**Key Difference from Tracing:**
+- **Tracing**: Push traces to collector (stdout now, OTLP later)
+- **Metrics**: Prometheus pulls from `/metrics` endpoint
+
+**📊 Go Runtime Metrics:**
+
+By default, `promhttp.Handler()` includes Go runtime metrics:
+- `go_gc_duration_seconds` - Garbage collection pause duration
+- `go_goroutines` - Number of goroutines
+- `go_memstats_*` - Memory statistics (heap, stack, allocations)
+- `process_*` - Process-level metrics (CPU, memory)
+
+**To disable Go runtime metrics** (for cleaner learning experience):
+
+```go
+// Option 1: Use InitMetricsWithConfig (disable Go metrics)
+telemetry.InitMetricsWithConfig("api-service", "1.0.0", true)  // true = disable
+
+// Option 2: Use default InitMetrics (includes Go metrics)
+telemetry.InitMetrics("api-service", "1.0.0")  // false = keep
+```
+
+**When to disable:**
+- ✅ During learning (focus on your custom metrics only)
+- ✅ When Go metrics add noise to output
+
+**When to keep:**
+- ✅ In production (monitor GC, memory, goroutines)
+- ✅ For performance debugging
+
+---
 
 #### Task 3.3: Implement Counter Metrics
+
 **Updates**: All services
 
+**What is a Counter?**
+- Monotonically increasing (only goes up)
+- Resets to 0 on restart
+- Perfect for counting events
+- Examples: requests served, errors occurred, items sold
+
 **Metrics to Add:**
-- `orders_total` - Total orders created (Counter)
-- `inventory_checks_total` - Total inventory checks (Counter)
-- `payments_total` - Total payments with status label (Counter)
-- `http_requests_total` - Total HTTP requests (Counter)
+
+| Metric Name | Type | Service | Labels | Purpose |
+|-------------|------|---------|--------|---------|
+| `orders_total` | Counter | API | `status` (completed/failed) | Total orders created |
+| `inventory_checks_total` | Counter | Inventory | `result` (available/unavailable) | Total inventory checks |
+| `payments_total` | Counter | Payment | `status` (success/declined) | Total payments processed |
+| `http_requests_total` | Counter | All | `method`, `endpoint`, `status_code` | Total HTTP requests |
 
 **Code Pattern:**
 ```go
-meter := otel.Meter("service-name")
-counter, _ := meter.Int64Counter("metric_name")
-counter.Add(ctx, 1, attribute.String("status", "success"))
+// 1. Get meter (once, at startup or package level)
+meter := otel.Meter("api-service")
+
+// 2. Create counter instrument
+ordersCounter, _ := meter.Int64Counter(
+    "orders_total",
+    metric.WithDescription("Total number of orders created"),
+    metric.WithUnit("{order}"),
+)
+
+// 3. Increment counter (in your handler)
+ordersCounter.Add(ctx, 1, 
+    attribute.String("status", "completed"),
+    attribute.String("product", order.Product),
+)
 ```
+
+**Where to Add:**
+- API Service: Increment when order created
+- Inventory Service: Increment on each check
+- Payment Service: Increment on each payment attempt
+- All Services: Increment on each HTTP request (in middleware)
+
+**What You'll See in Prometheus:**
+```promql
+# Total orders (cumulative - keeps increasing: 50, 150, 175...)
+orders_total
+
+# Orders by status (cumulative)
+orders_total{status="completed"}
+orders_total{status="failed"}
+
+# ⭐ How to get "requests in a time window" (NOT cumulative):
+# New orders in last 5 minutes (100, 25, etc. - actual new ones!)
+increase(orders_total[5m])
+
+# Orders per second (average over 5 minutes)
+rate(orders_total[5m])
+
+# Total new orders in last 1 minute
+increase(orders_total[1m])
+```
+
+---
 
 #### Task 3.4: Implement Gauge Metrics
+
 **Updates**: `services/inventory/main.go`
 
+**What is a Gauge?**
+- Current value that can go up or down
+- Like a thermometer or speedometer
+- Examples: current temperature, active users, items in stock
+- Use UpDownCounter in OpenTelemetry
+
 **Metrics to Add:**
-- `inventory_stock_level` - Current stock level per product (Gauge)
-- `active_requests` - Number of active requests (Gauge)
+
+| Metric Name | Type | Service | Labels | Purpose |
+|-------------|------|---------|--------|---------|
+| `inventory_stock_level` | Gauge | Inventory | `product` | Current stock per product |
+| `active_requests` | Gauge | All | - | Currently processing requests |
+| `order_queue_size` | Gauge | API | - | Orders waiting to process |
 
 **Code Pattern:**
 ```go
-gauge, _ := meter.Int64UpDownCounter("inventory_stock_level")
-gauge.Add(ctx, -5, attribute.String("product", "laptop"))
+// 1. Create gauge (UpDownCounter in OTel)
+stockGauge, _ := meter.Int64UpDownCounter(
+    "inventory_stock_level",
+    metric.WithDescription("Current inventory stock level"),
+    metric.WithUnit("{item}"),
+)
+
+// 2. Decrease gauge (when item sold)
+stockGauge.Add(ctx, -5, 
+    attribute.String("product", "laptop"),
+)
+
+// 3. Increase gauge (when restocked)
+stockGauge.Add(ctx, 10, 
+    attribute.String("product", "laptop"),
+)
 ```
+
+**Alternative: Observable Gauge (Async):**
+```go
+// Reports current value when Prometheus scrapes
+_, _ = meter.Int64ObservableGauge(
+    "inventory_stock_level",
+    metric.WithInt64Callback(func(ctx context.Context, o metric.Int64Observer) error {
+        for product, stock := range inventory.stock {
+            o.Observe(int64(stock), attribute.String("product", product))
+        }
+        return nil
+    }),
+)
+```
+
+**When to Use:**
+- Synchronous (UpDownCounter): When value changes in your code
+- Asynchronous (ObservableGauge): When reporting current state on demand
+
+**What You'll See in Prometheus:**
+```promql
+# Current stock levels
+inventory_stock_level
+
+# Stock for specific product
+inventory_stock_level{product="laptop"}
+
+# Products with low stock
+inventory_stock_level < 5
+```
+
+---
 
 #### Task 3.5: Implement Histogram Metrics
+
 **Updates**: All services
 
+**What is a Histogram?**
+- Records distribution of values
+- Automatically creates buckets
+- Provides: count, sum, percentiles (p50, p95, p99)
+- Examples: request latency, response size, order value
+
 **Metrics to Add:**
-- `http_request_duration_seconds` - HTTP request duration (Histogram)
-- `payment_processing_duration_seconds` - Payment processing time (Histogram)
-- `order_amount_dollars` - Order amount distribution (Histogram)
+
+| Metric Name | Type | Service | Labels | Purpose |
+|-------------|------|---------|--------|---------|
+| `http_request_duration_seconds` | Histogram | All | `method`, `endpoint` | Request latency |
+| `payment_processing_duration_seconds` | Histogram | Payment | `status` | Payment processing time |
+| `order_amount_dollars` | Histogram | API | - | Order value distribution |
+| `db_query_duration_seconds` | Histogram | API | `query_type` | Database query time |
 
 **Code Pattern:**
 ```go
-histogram, _ := meter.Float64Histogram(
+// 1. Create histogram
+requestDuration, _ := meter.Float64Histogram(
     "http_request_duration_seconds",
+    metric.WithDescription("HTTP request duration in seconds"),
     metric.WithUnit("s"),
 )
+
+// 2. Measure duration
 start := time.Now()
-// ... operation ...
+
+// ... your operation ...
+
 duration := time.Since(start).Seconds()
-histogram.Record(ctx, duration, attribute.String("endpoint", "/orders"))
+
+// 3. Record value
+requestDuration.Record(ctx, duration,
+    attribute.String("method", "POST"),
+    attribute.String("endpoint", "/orders"),
+    attribute.Int("status_code", 201),
+)
 ```
 
+**Custom Buckets (Optional):**
+```go
+// Default buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10]
+// Custom buckets for specific needs:
+histogram, _ := meter.Float64Histogram(
+    "order_amount_dollars",
+    metric.WithDescription("Distribution of order amounts"),
+    // Note: Buckets configured in Prometheus, not in code for OTel
+)
+```
+
+**What You'll See in Prometheus:**
+```promql
+# Average request duration
+rate(http_request_duration_seconds_sum[5m]) / rate(http_request_duration_seconds_count[5m])
+
+# 95th percentile (p95)
+histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[5m]))
+
+# 99th percentile (p99)
+histogram_quantile(0.99, rate(http_request_duration_seconds_bucket[5m]))
+
+# Requests slower than 1 second
+http_request_duration_seconds_bucket{le="1.0"}
+```
+
+---
+
 #### Task 3.6: Add Prometheus to Docker Compose
+
 **Updates**: `docker-compose.yml`
 
 **Additions:**
-- Prometheus container (port 9090)
-- Volume mount for prometheus.yml
-
-**New File**: `prometheus.yml`
 ```yaml
-scrape_configs:
-  - job_name: 'api-service'
-    static_configs:
-      - targets: ['api:8080']
-  - job_name: 'inventory-service'
-    static_configs:
-      - targets: ['inventory:8081']
-  - job_name: 'payment-service'
-    static_configs:
-      - targets: ['payment:8082']
+prometheus:
+  image: prom/prometheus:latest
+  container_name: observability-prometheus
+  ports:
+    - "9090:9090"
+  volumes:
+    - ./configs/prometheus.yml:/etc/prometheus/prometheus.yml
+    - prometheus-data:/prometheus
+  command:
+    - '--config.file=/etc/prometheus/prometheus.yml'
+    - '--storage.tsdb.path=/prometheus'
+  networks:
+    - observability-network
+
+volumes:
+  prometheus-data:
 ```
 
-#### Task 3.7: Test Metrics Collection
-**Actions:**
-- Access Prometheus UI at http://localhost:9090
-- Query metrics: `orders_total`, `inventory_stock_level`
-- View metric graphs
-- Test different metric types
+**New File**: `configs/prometheus.yml`
 
-**Deliverable:** Prometheus collecting and displaying metrics from all services
+```yaml
+# Global configuration
+global:
+  scrape_interval: 15s      # How often to scrape targets
+  evaluation_interval: 15s  # How often to evaluate rules
+
+# Scrape configurations
+scrape_configs:
+  # API Service
+  - job_name: 'api-service'
+    static_configs:
+      - targets: ['host.docker.internal:8080']  # For Docker Desktop
+        labels:
+          service: 'api'
+          environment: 'dev'
+    metrics_path: '/metrics'  # Where to scrape
+
+  # Inventory Service
+  - job_name: 'inventory-service'
+    static_configs:
+      - targets: ['host.docker.internal:8081']
+        labels:
+          service: 'inventory'
+          environment: 'dev'
+    metrics_path: '/metrics'
+
+  # Payment Service
+  - job_name: 'payment-service'
+    static_configs:
+      - targets: ['host.docker.internal:8082']
+        labels:
+          service: 'payment'
+          environment: 'dev'
+    metrics_path: '/metrics'
+```
+
+**Important Notes:**
+- `host.docker.internal` - Allows Prometheus (in Docker) to reach services on host
+- Alternative: Run services in Docker too, then use service names
+- `scrape_interval: 15s` - Prometheus scrapes every 15 seconds
+- `metrics_path: /metrics` - Standard Prometheus endpoint
+
+**Folder Structure:**
+```
+observability/
+├── configs/
+│   └── prometheus.yml       # Prometheus configuration
+├── docker-compose.yml       # Updated with Prometheus
+└── services/                # Your services
+```
+
+---
+
+#### Task 3.7: Expose /metrics Endpoint in Services
+
+**Updates**: All services' `main.go`
+
+**Add to Each Service:**
+```go
+import (
+    "github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+func main() {
+    // Initialize metrics (after telemetry.InitMetrics())
+    
+    // Expose Prometheus metrics endpoint
+    http.Handle("/metrics", promhttp.Handler())
+    
+    // ... rest of your handlers
+}
+```
+
+**What This Does:**
+- Exposes metrics at `http://localhost:8080/metrics` (for each service)
+- Prometheus scrapes this endpoint
+- Returns metrics in Prometheus text format
+
+**Example Output at /metrics:**
+```
+# HELP orders_total Total number of orders created
+# TYPE orders_total counter
+orders_total{status="completed"} 42
+orders_total{status="failed"} 3
+
+# HELP inventory_stock_level Current inventory stock level
+# TYPE inventory_stock_level gauge
+inventory_stock_level{product="laptop"} 8
+inventory_stock_level{product="mouse"} 45
+
+# HELP http_request_duration_seconds HTTP request duration
+# TYPE http_request_duration_seconds histogram
+http_request_duration_seconds_bucket{endpoint="/orders",le="0.005"} 10
+http_request_duration_seconds_bucket{endpoint="/orders",le="0.01"} 25
+http_request_duration_seconds_bucket{endpoint="/orders",le="0.1"} 90
+http_request_duration_seconds_sum{endpoint="/orders"} 12.5
+http_request_duration_seconds_count{endpoint="/orders"} 100
+```
+
+---
+
+#### Task 3.8: Test Metrics Collection
+
+**Actions:**
+
+**1. Start Prometheus:**
+```bash
+docker-compose up -d prometheus
+```
+
+**2. Start All Services:**
+```bash
+# Services expose /metrics endpoint
+go run services/api/main.go
+go run services/inventory/main.go
+go run services/payment/main.go
+```
+
+**3. Generate Some Metrics:**
+```bash
+# Create several orders
+for i in {1..10}; do
+  curl -X POST http://localhost:8080/orders \
+    -H "Content-Type: application/json" \
+    -d '{"product": "laptop", "quantity": 1, "amount": 999.99}'
+done
+```
+
+**4. View Metrics Directly:**
+```bash
+# Check what metrics are exposed
+curl http://localhost:8080/metrics
+curl http://localhost:8081/metrics
+curl http://localhost:8082/metrics
+```
+
+**5. Access Prometheus UI:**
+- Open: http://localhost:9090
+- Go to Status → Targets (verify services are UP)
+- Go to Graph tab
+
+**6. Run Queries:**
+
+```promql
+# Total orders (cumulative - always increasing)
+orders_total
+
+# ⭐ New orders in last 5 minutes (actual new requests in window)
+increase(orders_total[5m])
+
+# Orders per second (average rate)
+rate(orders_total[1m])
+
+# Current inventory (gauge - actual current value)
+inventory_stock_level
+
+# Request duration p95
+histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[5m]))
+
+# Total requests by endpoint (cumulative)
+sum(http_requests_total) by (endpoint)
+
+# ⭐ Requests in last 1 minute by endpoint (actual new requests)
+sum(increase(http_requests_total[1m])) by (endpoint)
+
+# Error rate (percentage)
+sum(rate(http_requests_total{status_code=~"5.."}[5m])) / sum(rate(http_requests_total[5m]))
+```
+
+---
+
+### What to Observe
+
+#### In Prometheus UI:
+
+**1. Targets Page (Status → Targets):**
+```
+api-service        UP    Last scrape: 2.5s ago
+inventory-service  UP    Last scrape: 1.8s ago
+payment-service    UP    Last scrape: 3.1s ago
+```
+
+**2. Graph Page:**
+- Time series of your metrics
+- Visualize trends over time
+- See spikes and patterns
+
+**3. Example Queries to Try:**
+
+| Query | What It Shows |
+|-------|---------------|
+| `orders_total` | Total orders (cumulative, always increasing) |
+| `increase(orders_total[5m])` | **NEW orders in last 5 minutes** ⭐ |
+| `rate(orders_total[5m])` | Orders per second (5min average) |
+| `inventory_stock_level{product="laptop"}` | Laptop stock level (current value) |
+| `histogram_quantile(0.99, rate(http_request_duration_seconds_bucket[5m]))` | 99th percentile latency |
+| `sum(http_requests_total) by (status_code)` | Total requests by status (cumulative) |
+| `sum(increase(http_requests_total[1m])) by (endpoint)` | **Requests in last 1 min by endpoint** ⭐ |
+
+---
+
+### Deliverable
+
+By end of Phase 3, you'll have:
+- ✅ MeterProvider initialized in all services
+- ✅ Counter metrics for events (orders, requests, payments)
+- ✅ Gauge metrics for current state (inventory levels)
+- ✅ Histogram metrics for distributions (latency, amounts)
+- ✅ `/metrics` endpoint exposing metrics
+- ✅ Prometheus scraping and storing metrics
+- ✅ Ability to query metrics with PromQL
+- ✅ Understanding of metric types and when to use them
+
+**Next Phase:** Add Tempo for distributed tracing storage (replace stdout)
+
+---
+
+### Quick Reference - Phase 3 Concepts
+
+| Concept | What It Is | Example |
+|---------|-----------|---------|
+| **Metric** | Numerical measurement over time | Request count, latency, stock level |
+| **Counter** | Cumulative (50→150→175). Use `increase()` for delta | Counter: 50, 150, 175... `increase()[5m]`: 100, 25... |
+| **Gauge** | Can go up or down | Stock: 10, 5, 15, 8... |
+| **Histogram** | Distribution in buckets | Latency: 10ms, 50ms, 200ms, 1s |
+| **Meter** | Creates metrics | `meter.Int64Counter("orders_total")` |
+| **MeterProvider** | Creates meters | Configured once at startup |
+| **Prometheus** | Metrics database | Scrapes `/metrics` endpoint |
+| **PromQL** | Query language | `rate(orders_total[5m])` |
+| **Scrape** | Prometheus pulls metrics | Every 15 seconds by default |
+| **Label** | Dimension of metric | `status="completed"` |
+
+---
+
+### Key Differences: Traces vs Metrics
+
+| Aspect | Traces (Phase 2) | Metrics (Phase 3) |
+|--------|-----------------|-------------------|
+| **What** | Individual request flow | Aggregated numbers |
+| **Cardinality** | High (one per request) | Low (summarized) |
+| **Storage** | Expensive (lots of data) | Cheap (aggregated) |
+| **Use Case** | Debug specific request | Monitor overall health |
+| **Example** | "Why is order X slow?" | "What's average latency?" |
+| **Tool** | Tempo/Jaeger | Prometheus |
+| **Query** | TraceID lookup | PromQL aggregations |
+
+**Together:** Complete observability! Metrics find problems, traces debug them. 🎯
 
 ---
 

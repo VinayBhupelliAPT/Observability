@@ -7,15 +7,18 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"observability/services/shared"
 	"observability/services/shared/telemetry"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
 )
 
 const (
@@ -30,12 +33,33 @@ type CreateOrderRequest struct {
 	Amount   float64 `json:"amount"`
 }
 
+// Metrics instruments
+var (
+	// Counters (Task 3.3)
+	ordersCounter      metric.Int64Counter
+	httpRequestCounter metric.Int64Counter
+
+	// Histograms (Task 3.5)
+	requestDuration metric.Float64Histogram
+	orderAmount     metric.Float64Histogram
+	dbQueryDuration metric.Float64Histogram
+)
+
 func main() {
 	// Initialize tracing FIRST
 	if err := telemetry.InitTracing("api-service", "1.0.0"); err != nil {
 		log.Fatalf("Failed to initialize tracing: %v", err)
 	}
 	defer telemetry.Shutdown(context.Background())
+
+	// Initialize metrics
+	if err := telemetry.InitMetrics("api-service", "1.0.0"); err != nil {
+		log.Fatalf("Failed to initialize metrics: %v", err)
+	}
+	defer telemetry.ShutdownMetrics(context.Background())
+
+	// Create metric instruments
+	initMetrics()
 
 	// Initialize database connection
 	if err := shared.InitDB(); err != nil {
@@ -60,13 +84,93 @@ func main() {
 		"GET /health",
 	))
 
+	// Prometheus metrics endpoint
+	// This exposes metrics in Prometheus format for scraping
+	http.Handle("/metrics", promhttp.Handler())
+
 	log.Println("API Service starting on port 8080...")
+	log.Println("📊 Metrics available at http://localhost:8080/metrics")
 	if err := http.ListenAndServe(":8080", nil); err != nil {
 		log.Fatal(err)
 	}
 }
 
+// initMetrics creates all metric instruments
+func initMetrics() {
+	meter := otel.Meter("api-service")
+
+	// Task 3.3: Counter Metrics
+	var err error
+	ordersCounter, err = meter.Int64Counter(
+		"orders_total",
+		metric.WithDescription("Total number of orders created"),
+		metric.WithUnit("{order}"),
+	)
+	if err != nil {
+		log.Printf("Failed to create orders counter: %v", err)
+	}
+
+	httpRequestCounter, err = meter.Int64Counter(
+		"http_requests_total",
+		metric.WithDescription("Total number of HTTP requests"),
+		metric.WithUnit("{request}"),
+	)
+	if err != nil {
+		log.Printf("Failed to create HTTP request counter: %v", err)
+	}
+
+	// Task 3.5: Histogram Metrics
+	requestDuration, err = meter.Float64Histogram(
+		"http_request_duration_seconds",
+		metric.WithDescription("HTTP request duration in seconds"),
+		metric.WithUnit("s"),
+	)
+	if err != nil {
+		log.Printf("Failed to create request duration histogram: %v", err)
+	}
+
+	orderAmount, err = meter.Float64Histogram(
+		"order_amount_dollars",
+		metric.WithDescription("Distribution of order amounts in dollars"),
+		metric.WithUnit("$"),
+	)
+	if err != nil {
+		log.Printf("Failed to create order amount histogram: %v", err)
+	}
+
+	dbQueryDuration, err = meter.Float64Histogram(
+		"db_query_duration_seconds",
+		metric.WithDescription("Database query duration in seconds"),
+		metric.WithUnit("s"),
+	)
+	if err != nil {
+		log.Printf("Failed to create DB query duration histogram: %v", err)
+	}
+
+	log.Println("✅ Metrics instruments created successfully")
+}
+
 func handleOrders(w http.ResponseWriter, r *http.Request) {
+	// Task 3.5: Measure request duration
+	start := time.Now()
+	defer func() {
+		duration := time.Since(start).Seconds()
+		requestDuration.Record(r.Context(), duration,
+			metric.WithAttributes(
+				attribute.String("method", r.Method),
+				attribute.String("endpoint", "/orders"),
+			),
+		)
+	}()
+
+	// Task 3.3: Count HTTP requests
+	httpRequestCounter.Add(r.Context(), 1,
+		metric.WithAttributes(
+			attribute.String("method", r.Method),
+			attribute.String("endpoint", "/orders"),
+		),
+	)
+
 	switch r.Method {
 	case http.MethodPost:
 		createOrder(w, r)
@@ -147,6 +251,13 @@ func createOrder(w http.ResponseWriter, r *http.Request) {
 		span.AddEvent("insufficient_inventory")
 		span.SetStatus(codes.Error, "insufficient inventory")
 		saveOrder(ctx, order)
+		// Task 3.3: Count failed order
+		ordersCounter.Add(ctx, 1,
+			metric.WithAttributes(
+				attribute.String("status", "failed"),
+				attribute.String("product", order.Product),
+			),
+		)
 		respondJSON(w, http.StatusOK, order)
 		return
 	}
@@ -169,6 +280,13 @@ func createOrder(w http.ResponseWriter, r *http.Request) {
 		span.AddEvent("payment_declined")
 		span.SetStatus(codes.Error, "payment declined")
 		saveOrder(ctx, order)
+		// Task 3.3: Count failed order
+		ordersCounter.Add(ctx, 1,
+			metric.WithAttributes(
+				attribute.String("status", "failed"),
+				attribute.String("product", order.Product),
+			),
+		)
 		respondJSON(w, http.StatusOK, order)
 		return
 	}
@@ -182,9 +300,31 @@ func createOrder(w http.ResponseWriter, r *http.Request) {
 		log.Printf("Error saving order: %v", err)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "failed to save order")
+		// Task 3.3: Count failed order
+		ordersCounter.Add(ctx, 1,
+			metric.WithAttributes(
+				attribute.String("status", "failed"),
+				attribute.String("product", order.Product),
+			),
+		)
 		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to save order"})
 		return
 	}
+
+	// Task 3.3: Count successful order
+	ordersCounter.Add(ctx, 1,
+		metric.WithAttributes(
+			attribute.String("status", "completed"),
+			attribute.String("product", order.Product),
+		),
+	)
+
+	// Task 3.5: Record order amount distribution
+	orderAmount.Record(ctx, order.Amount,
+		metric.WithAttributes(
+			attribute.String("product", order.Product),
+		),
+	)
 
 	// Success!
 	span.AddEvent("order_completed")
@@ -268,6 +408,18 @@ func saveOrder(ctx context.Context, order shared.Order) error {
 	tracer := otel.Tracer("api-service")
 	_, span := tracer.Start(ctx, "save_order_to_db")
 	defer span.End()
+
+	// Task 3.5: Measure database query duration
+	start := time.Now()
+	defer func() {
+		duration := time.Since(start).Seconds()
+		dbQueryDuration.Record(ctx, duration,
+			metric.WithAttributes(
+				attribute.String("query_type", "insert"),
+				attribute.String("table", "orders"),
+			),
+		)
+	}()
 
 	span.SetAttributes(
 		attribute.String("order.id", order.ID),

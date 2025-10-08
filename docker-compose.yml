@@ -31,18 +31,30 @@ services:
       timeout: 5s
       retries: 5
 
-  # Future services will be added in later phases:
-  # - prometheus (Phase 3)
-  # - tempo (Phase 4)
-  # - loki (Phase 5)
-  # - promtail (Phase 5)
-  # - grafana (Phase 6)
-  # - otel-collector (Phase 4)
+  # Prometheus - Metrics collection and storage
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: observability-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./configs/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus-data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
 
 volumes:
   postgres-data:
+  prometheus-data:
 
 networks:
   default:
     name: observability-network
 
+ # Future services will be added in later phases:
+  # - tempo (Phase 4)
+  # - loki (Phase 5)
+  # - promtail (Phase 5)
+  # - grafana (Phase 6)
+  # - otel-collector (Phase 4)

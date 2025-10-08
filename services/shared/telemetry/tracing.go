@@ -7,6 +7,7 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.21.0"
@@ -63,8 +64,19 @@ func InitTracing(serviceName, serviceVersion string) error {
 	// This allows you to get tracers anywhere with otel.Tracer()
 	otel.SetTracerProvider(TracerProvider)
 
+	// Step 5: Set global propagator for context propagation
+	// This is CRITICAL for distributed tracing!
+	// Without this, trace context won't be propagated via HTTP headers
+	otel.SetTextMapPropagator(
+		propagation.NewCompositeTextMapPropagator(
+			propagation.TraceContext{}, // W3C Trace Context (traceparent header)
+			propagation.Baggage{},      // W3C Baggage (for cross-cutting concerns)
+		),
+	)
+
 	log.Printf("✅ Tracing initialized for service: %s (version: %s)", serviceName, serviceVersion)
 	log.Println("📊 Traces will be printed to console (stdout)")
+	log.Println("🔗 Trace context propagation enabled (W3C Trace Context)")
 
 	return nil
 }
