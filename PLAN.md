@@ -1145,126 +1145,652 @@ By end of Phase 3, you'll have:
 ## Phase 4: Distributed Tracing with Tempo (Week 4)
 
 ### Goal
-Implement distributed tracing across services using Tempo.
+Store and query distributed traces using Tempo, replacing stdout exporter with production-ready trace storage.
+
+### What You'll Learn
+
+**Key Concepts:**
+- **Tempo**: Grafana's distributed tracing backend (stores traces)
+- **OTLP**: OpenTelemetry Protocol (standard way to send telemetry data)
+- **OpenTelemetry Collector**: Vendor-agnostic telemetry pipeline
+- **Trace Storage**: Moving from console output to persistent storage
+- **Trace Querying**: Finding specific traces by TraceID
+
+**Architecture:**
+```
+Your Services → OTLP Exporter → OpenTelemetry Collector → Tempo → Grafana (Phase 6)
+     ↓              ↓                    ↓                  ↓
+   Traces      gRPC/HTTP          Receives & Routes    Stores Traces
+```
+
+---
+
+### Understanding the Components
+
+**1. Why Replace Stdout Exporter?**
+
+| Stdout Exporter (Phase 2) | OTLP Exporter (Phase 4) |
+|---------------------------|-------------------------|
+| ✅ Great for learning/debugging | ✅ Production-ready |
+| ❌ Prints to console | ✅ Sends to backend |
+| ❌ No persistence | ✅ Persistent storage |
+| ❌ No querying | ✅ Query by TraceID |
+| ❌ Lost after restart | ✅ Historical data |
+
+**2. What is OTLP (OpenTelemetry Protocol)?**
+
+- Industry-standard protocol for sending telemetry data
+- Supports gRPC (fast, binary) and HTTP (universal)
+- Works with any OTLP-compatible backend (Tempo, Jaeger, etc.)
+- Used for traces, metrics, and logs
+
+**3. What is OpenTelemetry Collector?**
+
+Think of it as a **"telemetry router"**:
+- **Receives** telemetry from services (via OTLP)
+- **Processes** data (sampling, filtering, batching)
+- **Exports** to multiple backends (Tempo, Prometheus, etc.)
+
+**Why use a Collector instead of direct export?**
+- Decouples services from backends (change Tempo → Jaeger without code changes)
+- Centralized configuration
+- Reduces load on services (buffering, batching)
+- Can send same data to multiple backends
+
+**4. What is Tempo?**
+
+- **Distributed tracing backend** created by Grafana Labs
+- Stores traces persistently (local filesystem or S3/GCS)
+- Integrates with Grafana for visualization
+- Cost-effective (object storage friendly)
+- TraceID-based lookup (fast queries)
+
+---
 
 ### Tasks
 
-#### Task 4.1: Install OTLP Exporter
+#### Task 4.1: Install OTLP Exporter Package
+
+**Action:**
 ```bash
 go get go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc
 ```
 
-#### Task 4.2: Setup OTLP Trace Exporter
+**What this package does:**
+- Exports traces using OTLP protocol over gRPC
+- Replaces `stdouttrace` exporter from Phase 2
+- Connects to OpenTelemetry Collector (port 4317)
+
+**Import path:**
+```go
+import "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
+```
+
+---
+
+#### Task 4.2: Update Trace Exporter to OTLP
+
 **Updates**: `services/shared/telemetry/tracing.go`
 
-**Functionality:**
-- Configure OTLP gRPC exporter
-- Export traces to OpenTelemetry Collector
-- Configure sampling (always on for learning)
-- Add resource attributes (service.name, service.version)
+**What We're Changing:**
 
-#### Task 4.3: Add Custom Spans
-**Updates**: All services
-
-**Span Examples:**
-- In API Service: "validate_order", "create_order_in_db"
-- In Inventory Service: "check_stock", "reserve_items"
-- In Payment Service: "validate_payment", "process_transaction"
+| Before (Phase 2) | After (Phase 4) |
+|-----------------|----------------|
+| `stdouttrace.New()` | `otlptracegrpc.New()` |
+| Prints to console | Sends to Collector via gRPC |
+| No configuration needed | Requires Collector endpoint |
 
 **Code Pattern:**
-```go
-tracer := otel.Tracer("service-name")
-ctx, span := tracer.Start(ctx, "operation-name")
-defer span.End()
 
-// Add attributes
-span.SetAttributes(
-    attribute.String("order.id", orderID),
-    attribute.Float64("order.amount", amount),
+```go
+import (
+    "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
+    "google.golang.org/grpc"
+    "google.golang.org/grpc/credentials/insecure"
 )
 
-// Add events
-span.AddEvent("validation_complete")
+func InitTracing(serviceName, serviceVersion string) error {
+    // Create OTLP exporter (sends to Collector via gRPC)
+    exporter, err := otlptracegrpc.New(
+        context.Background(),
+        otlptracegrpc.WithEndpoint("localhost:4317"),  // Collector gRPC endpoint
+        otlptracegrpc.WithInsecure(),                   // No TLS for local dev
+    )
+    if err != nil {
+        return fmt.Errorf("failed to create OTLP exporter: %w", err)
+    }
 
-// Record errors
-if err != nil {
-    span.RecordError(err)
-    span.SetStatus(codes.Error, err.Error())
+    // Create resource (same as Phase 2)
+    resource, err := resource.New(
+        context.Background(),
+        resource.WithAttributes(
+            semconv.ServiceName(serviceName),
+            semconv.ServiceVersion(serviceVersion),
+        ),
+    )
+    
+    // Create TracerProvider with OTLP exporter
+    tp := trace.NewTracerProvider(
+        trace.WithBatcher(exporter),  // Batch spans for efficiency
+        trace.WithResource(resource),
+        trace.WithSampler(trace.AlwaysSample()),  // Sample all traces (for learning)
+    )
+    
+    otel.SetTracerProvider(tp)
+    
+    // IMPORTANT: Still need propagator for distributed tracing
+    otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+        propagation.TraceContext{},
+        propagation.Baggage{},
+    ))
+    
+    return nil
 }
 ```
 
-#### Task 4.4: Propagate Context Between Services
-**Updates**: HTTP client calls in services
+**Key Configuration Options:**
 
-**Functionality:**
-- Use `otelhttp` instrumentation for HTTP clients
-- Ensure trace context is propagated via HTTP headers
-- Test end-to-end trace from API → Inventory → Payment
+- **`WithEndpoint()`**: Where to send traces (Collector address)
+- **`WithInsecure()`**: No TLS encryption (development only!)
+- **`WithBatcher()`**: Batches spans before sending (more efficient than sending one-by-one)
+- **`AlwaysSample()`**: Captures 100% of traces (for learning; use probabilistic in production)
 
-#### Task 4.5: Add OpenTelemetry Collector
+**Production vs Development:**
+
+```go
+// Development (local)
+otlptracegrpc.WithEndpoint("localhost:4317")
+otlptracegrpc.WithInsecure()
+
+// Production
+otlptracegrpc.WithEndpoint("otel-collector.company.com:4317")
+otlptracegrpc.WithTLSCredentials(credentials.NewClientTLSFromCert(...))
+```
+
+---
+
+#### Task 4.3: Verify Custom Spans (Already Implemented!)
+
+**Status**: ✅ Already completed in Phase 2!
+
+Your services already have:
+- Manual spans for business logic (`validate_order`, `check_stock`, `process_transaction`)
+- HTTP auto-instrumentation (`otelhttp.NewHandler`, `otelhttp.NewTransport`)
+- Span attributes, events, and error handling
+- Context propagation between services
+
+**No code changes needed** - these spans will now go to Tempo instead of stdout!
+
+**What happens:**
+```
+Before (Phase 2):
+Service → Span → Stdout Exporter → Console (JSON)
+
+After (Phase 4):
+Service → Span → OTLP Exporter → Collector → Tempo → Storage
+```
+
+**Review your existing spans:**
+
+| Service | Span Names | Already Implemented? |
+|---------|-----------|---------------------|
+| API | `POST /orders`, `validate_order`, `save_order_to_db`, `check_inventory_service`, `process_payment_service` | ✅ Yes |
+| Inventory | `POST /inventory/check`, `POST /inventory/reserve`, `check_stock`, `reserve_stock` | ✅ Yes |
+| Payment | `POST /payment/process`, `process_transaction` | ✅ Yes |
+
+---
+
+#### Task 4.4: Add OpenTelemetry Collector
+
 **Updates**: `docker-compose.yml`
 
-**Additions:**
-- OpenTelemetry Collector container (ports 4317, 4318)
-
-**New File**: `otel-collector-config.yml`
+**Add Collector Service:**
 ```yaml
+otel-collector:
+  image: otel/opentelemetry-collector-contrib:latest
+  container_name: observability-otel-collector
+  command: ["--config=/etc/otel-collector-config.yml"]
+  volumes:
+    - ./configs/otel-collector-config.yml:/etc/otel-collector-config.yml
+  ports:
+    - "4317:4317"   # OTLP gRPC receiver (services on host send here)
+    - "4318:4318"   # OTLP HTTP receiver (alternative)
+    - "8888:8888"   # Collector metrics (for monitoring the collector itself)
+  networks:
+    - observability-network
+  depends_on:
+    - tempo
+```
+
+**Important Port Configuration:**
+- **Collector exposes 4317 to host** → Your services use `localhost:4317`
+- **Tempo does NOT expose 4317 to host** → Only Collector uses `tempo:4317` via Docker network
+
+**New File**: `configs/otel-collector-config.yml`
+
+```yaml
+# OpenTelemetry Collector Configuration
+# This collector receives traces from services and sends to Tempo
+
 receivers:
+  # OTLP receiver - accepts traces from services
   otlp:
     protocols:
       grpc:
+        endpoint: "0.0.0.0:4317"  # Services send traces here
       http:
+        endpoint: "0.0.0.0:4318"  # Alternative HTTP endpoint
+
+processors:
+  # Batch processor - groups spans for efficiency
+  batch:
+    timeout: 10s
+    send_batch_size: 100
+
+  # Memory limiter - prevent OOM
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 512
 
 exporters:
-  prometheus:
-    endpoint: "0.0.0.0:8889"
+  # Export traces to Tempo
   otlp:
     endpoint: tempo:4317
     tls:
-      insecure: true
+      insecure: true  # No TLS for local Docker network
+
+  # Debug: Print traces to collector logs (optional, for learning)
+  logging:
+    loglevel: debug
 
 service:
   pipelines:
     traces:
-      receivers: [otlp]
-      exporters: [otlp]
-    metrics:
-      receivers: [otlp]
-      exporters: [prometheus]
+      receivers: [otlp]                          # Receive from services
+      processors: [memory_limiter, batch]        # Process spans
+      exporters: [otlp, logging]                 # Send to Tempo + console
 ```
 
-#### Task 4.6: Add Tempo to Docker Compose
+**Configuration Breakdown:**
+
+| Section | Purpose | Key Settings |
+|---------|---------|--------------|
+| **receivers** | How telemetry enters the Collector | `otlp` on ports 4317 (gRPC) and 4318 (HTTP) |
+| **processors** | Transform/filter data | `batch` (efficiency), `memory_limiter` (safety) |
+| **exporters** | Where to send data | `otlp` (to Tempo), `logging` (debug) |
+| **service.pipelines** | Connect receivers → processors → exporters | Defines data flow |
+
+**Data Flow:**
+```
+Your Service (port 8080)
+     ↓
+OTLP Exporter (in Go code)
+     ↓
+Collector Receiver (port 4317)
+     ↓
+Processors (batch, memory_limiter)
+     ↓
+Exporters (Tempo, logging)
+     ↓
+Tempo Storage
+```
+
+---
+
+#### Task 4.5: Add Tempo to Docker Compose
+
 **Updates**: `docker-compose.yml`
 
-**Additions:**
-- Tempo container (ports 3200, 4317)
-
-**New File**: `tempo.yml`
+**Add Tempo Service:**
 ```yaml
+tempo:
+  image: grafana/tempo:latest
+  container_name: observability-tempo
+  command: ["-config.file=/etc/tempo.yml"]
+  volumes:
+    - ./configs/tempo.yml:/etc/tempo.yml
+    - tempo-data:/var/tempo
+  ports:
+    - "3200:3200"   # Tempo HTTP (query API) - exposed to host
+    # Note: 4317 NOT exposed to host - only accessible via Docker network
+  networks:
+    - observability-network
+
+volumes:
+  tempo-data:
+    name: tempo-data
+```
+
+**Why Tempo's 4317 is NOT Exposed:**
+- Services (on host) → `localhost:4317` → **Collector**
+- Collector (in Docker) → `tempo:4317` → **Tempo** (internal network)
+- This prevents services from bypassing the Collector
+- Collector can batch, process, and route traces efficiently
+
+**New File**: `configs/tempo.yml`
+
+```yaml
+# Tempo Configuration
+# Simple local storage for learning
+
 server:
-  http_listen_port: 3200
+  http_listen_port: 3200  # Query API endpoint
 
 distributor:
   receivers:
     otlp:
       protocols:
         grpc:
+          endpoint: "0.0.0.0:4317"  # Receive from Collector
+
+ingester:
+  trace_idle_period: 10s       # How long to wait before flushing
+  max_block_bytes: 1_000_000   # Maximum block size
+  max_block_duration: 5m       # Maximum block duration
+
+compactor:
+  compaction:
+    block_retention: 1h        # Keep traces for 1 hour (for learning)
 
 storage:
   trace:
-    backend: local
+    backend: local                    # Use local filesystem
     local:
-      path: /tmp/tempo/traces
+      path: /var/tempo/traces         # Where to store traces
+    wal:
+      path: /var/tempo/wal            # Write-ahead log
+    pool:
+      max_workers: 100
+      queue_depth: 10000
 ```
 
-#### Task 4.7: Test Distributed Tracing
-**Actions:**
-- Create orders through API
-- View traces in Tempo (via Grafana later)
-- Verify trace spans across all services
-- Understand parent-child span relationships
+**Configuration Breakdown:**
 
-**Deliverable:** Complete distributed traces flowing through Collector to Tempo
+| Component | Purpose | Configuration |
+|-----------|---------|---------------|
+| **server** | HTTP API for queries | Port 3200 |
+| **distributor** | Receives traces from Collector | OTLP on port 4317 (internal only) |
+| **ingester** | Writes traces to storage | Flush after 10s of inactivity |
+| **compactor** | Merges and cleans up traces | Keep traces for 1 hour |
+| **storage** | Where traces are stored | Local filesystem at `/var/tempo/traces` |
+
+**Storage Options:**
+
+| Backend | Use Case | Configuration |
+|---------|----------|---------------|
+| **local** | Development, learning | Path on disk |
+| **s3** | Production (AWS) | Bucket name, credentials |
+| **gcs** | Production (Google Cloud) | Bucket name, credentials |
+| **azure** | Production (Azure) | Container name, credentials |
+
+---
+
+#### Task 4.6: Update Service Configurations
+
+**Updates**: All service `main.go` files
+
+**Change telemetry initialization:**
+
+```go
+// Before (Phase 2 - stdout)
+if err := telemetry.InitTracing("api-service", "1.0.0"); err != nil {
+    log.Fatalf("Failed to initialize tracing: %v", err)
+}
+
+// After (Phase 4 - OTLP to Collector)
+// Same call! Just update the InitTracing() implementation in tracing.go
+if err := telemetry.InitTracing("api-service", "1.0.0"); err != nil {
+    log.Fatalf("Failed to initialize tracing: %v", err)
+}
+```
+
+**No changes needed in service code** - only in `telemetry/tracing.go`!
+
+**Why?** Abstraction! Your services don't care where traces go (stdout, Tempo, Jaeger) - that's configured in the telemetry package.
+
+---
+
+#### Task 4.7: Test Distributed Tracing End-to-End
+
+**Step 1: Start Infrastructure**
+```bash
+docker-compose up -d tempo otel-collector
+```
+
+**Step 2: Verify Services Running**
+```bash
+docker ps | grep -E "tempo|otel-collector"
+
+# Should see:
+# observability-tempo
+# observability-otel-collector
+```
+
+**Step 3: Start Your Services**
+```bash
+# Terminal 1
+go run services/api/main.go
+
+# Terminal 2
+go run services/inventory/main.go
+
+# Terminal 3
+go run services/payment/main.go
+```
+
+**Step 4: Create an Order (Generate Trace)**
+```bash
+curl -X POST http://localhost:8080/orders \
+  -H "Content-Type: application/json" \
+  -d '{
+    "product": "laptop",
+    "quantity": 1,
+    "amount": 999.99
+  }'
+```
+
+**Step 5: Check Collector Logs (Debug)**
+```bash
+docker logs observability-otel-collector | tail -20
+
+# Look for:
+# "Trace received"
+# "Exporting trace to tempo"
+```
+
+**Step 6: Query Tempo API (Find Trace)**
+
+First, get the TraceID from your service logs:
+```bash
+# From API service output, find line like:
+# TraceID: abc123def456...
+```
+
+Then query Tempo:
+```bash
+# Search for traces
+curl http://localhost:3200/api/search
+
+# Get specific trace by TraceID
+curl http://localhost:3200/api/traces/<TRACE_ID>
+```
+
+**What You'll See:**
+
+```json
+{
+  "batches": [
+    {
+      "resource": {
+        "attributes": [
+          {"key": "service.name", "value": {"stringValue": "api-service"}},
+          {"key": "service.version", "value": {"stringValue": "1.0.0"}}
+        ]
+      },
+      "scopeSpans": [
+        {
+          "scope": {"name": "api-service"},
+          "spans": [
+            {
+              "traceId": "abc123...",
+              "spanId": "def456...",
+              "name": "POST /orders",
+              "kind": "SPAN_KIND_SERVER",
+              "startTimeUnixNano": "1696800000000000000",
+              "endTimeUnixNano": "1696800001000000000",
+              "attributes": [
+                {"key": "http.method", "value": {"stringValue": "POST"}},
+                {"key": "http.route", "value": {"stringValue": "/orders"}}
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
+**Step 7: Verify Multi-Service Trace**
+
+Check that one trace spans all three services:
+```bash
+curl http://localhost:3200/api/traces/<TRACE_ID> | jq '.batches[].resource.attributes[] | select(.key=="service.name")'
+
+# Should see:
+# "api-service"
+# "inventory-service"
+# "payment-service"
+```
+
+---
+
+### Testing Checklist
+
+**Verify Each Component:**
+
+```bash
+# 1. Tempo is running and healthy
+curl http://localhost:3200/ready
+# Expected: {"ready": "true"}
+
+# 2. Collector is receiving traces
+docker logs observability-otel-collector 2>&1 | grep -i "trace"
+
+# 3. Services can connect to Collector
+# Check service startup logs for:
+# "✅ Tracing initialized successfully"
+# "Connected to OTLP endpoint: localhost:4317"
+
+# 4. Create test traces
+for i in {1..5}; do
+  curl -X POST http://localhost:8080/orders \
+    -H "Content-Type: application/json" \
+    -d '{"product":"laptop","quantity":1,"amount":999.99}'
+  sleep 2
+done
+
+# 5. Query traces in Tempo
+curl http://localhost:3200/api/search?tags=service.name=api-service
+```
+
+---
+
+### Troubleshooting
+
+| Problem | Cause | Solution |
+|---------|-------|----------|
+| Services can't connect to Collector | Collector not running or 4317 not exposed | Verify Collector exposes `4317:4317` in docker-compose |
+| Collector logs show "connection refused" | Tempo not running | `docker-compose up -d tempo` |
+| No traces in Tempo | Services still using stdout exporter | Update `telemetry/tracing.go` to use OTLP |
+| `dial tcp: connection refused` | Wrong endpoint in code | Check `otlptracegrpc.WithEndpoint("localhost:4317")` |
+| Traces missing spans from other services | Context not propagating | Verify `otel.SetTextMapPropagator()` is set |
+| Services bypass Collector | Tempo's 4317 exposed to host | Remove `4317:4317` from Tempo, only keep on Collector |
+
+---
+
+### Deliverable
+
+By end of Phase 4, you'll have:
+- ✅ OTLP exporter replacing stdout exporter
+- ✅ OpenTelemetry Collector receiving traces from services
+- ✅ Tempo storing traces persistently
+- ✅ Ability to query traces by TraceID
+- ✅ Complete distributed traces spanning all services
+- ✅ Foundation for Grafana integration (Phase 6)
+
+**What Changed from Phase 2:**
+```
+Phase 2: Service → Stdout → Console (JSON)
+Phase 4: Service → OTLP → Collector → Tempo → Storage → Query API
+```
+
+**Next Phase:** Add Loki for log aggregation
+
+---
+
+### Quick Reference - Phase 4 Concepts
+
+| Concept | What It Is | Example |
+|---------|-----------|---------|
+| **OTLP** | OpenTelemetry Protocol | Standard for sending traces/metrics/logs |
+| **OTLP Exporter** | Sends data via OTLP | `otlptracegrpc.New()` |
+| **Collector** | Telemetry router/processor | Receives from services, sends to backends |
+| **Tempo** | Trace storage backend | Stores traces, queryable by TraceID |
+| **Receiver** | Collector input | OTLP receiver on port 4317 |
+| **Exporter** | Collector output | OTLP exporter to Tempo |
+| **Processor** | Transforms data in Collector | Batch, memory_limiter, sampling |
+| **Pipeline** | Data flow in Collector | receivers → processors → exporters |
+| **TraceID Lookup** | Query specific trace | `GET /api/traces/{traceID}` |
+| **Distributor** | Tempo component that receives traces | OTLP on port 4317 |
+| **Ingester** | Writes traces to storage | Buffers before flush |
+| **Compactor** | Merges and cleans old traces | Retention policies |
+
+---
+
+### Architecture Diagram
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                    Your Services (Host)                          │
+│  ┌─────────┐      ┌────────────┐      ┌─────────┐              │
+│  │   API   │─────→│ Inventory  │      │ Payment │              │
+│  │  :8080  │      │   :8081    │←────→│  :8082  │              │
+│  └────┬────┘      └──────┬─────┘      └────┬────┘              │
+│       │                  │                  │                    │
+│       └──────────────────┼──────────────────┘                    │
+└───────────────────────────┼──────────────────────────────────────┘
+                            │
+                            │ localhost:4317 (OTLP)
+                            ↓
+                ┌───────────────────────────┐
+                │   OpenTelemetry Collector │
+                │   Port 4317 (host-exposed)│  ← Services connect here
+                │   • Receives traces       │
+                │   • Batches spans         │
+                │   • Processes data        │
+                └─────────────┬─────────────┘
+                              │
+                              │ tempo:4317 (internal Docker network)
+                              ↓
+                ┌─────────────────────────────┐
+                │         Tempo               │
+                │   Port 3200 (query API)     │  ← Exposed to host
+                │   Port 4317 (internal only) │  ← NOT exposed to host
+                │   • Stores traces           │
+                │   • Queryable by TraceID    │
+                └──────────────┬──────────────┘
+                               │
+                         ┌─────▼─────┐
+                         │  Storage  │  ← /var/tempo/traces
+                         │  (local)  │     (or S3/GCS in prod)
+                         └───────────┘
+```
+
+**Port Flow:**
+- Services → `localhost:4317` → Collector (exposed port)
+- Collector → `tempo:4317` → Tempo (internal Docker network)
+- You → `localhost:3200` → Tempo Query API (exposed port)
 
 ---
 

@@ -44,17 +44,42 @@ services:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
 
+  # Tempo - Distributed tracing backend
+  tempo:
+    image: grafana/tempo:latest
+    container_name: observability-tempo
+    command: ["-config.file=/etc/tempo.yml"]
+    ports:
+      - "3200:3200"   # Tempo HTTP (query API)
+      # Note: 4317 NOT exposed to host - only accessible via Docker network
+    volumes:
+      - ./configs/tempo.yml:/etc/tempo.yml
+      - tempo-data:/var/tempo
+
+  # OpenTelemetry Collector - Receives traces and sends to Tempo
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:latest
+    container_name: observability-otel-collector
+    command: ["--config=/etc/otel-collector-config.yml"]
+    ports:
+      - "4317:4317"   # OTLP gRPC receiver (services send here)
+      - "4318:4318"   # OTLP HTTP receiver
+      - "8888:8888"   # Collector metrics
+    volumes:
+      - ./configs/otel-collector-config.yml:/etc/otel-collector-config.yml
+    depends_on:
+      - tempo
+
 volumes:
   postgres-data:
   prometheus-data:
+  tempo-data:
 
 networks:
   default:
     name: observability-network
 
- # Future services will be added in later phases:
-  # - tempo (Phase 4)
+# Future services will be added in later phases:
   # - loki (Phase 5)
   # - promtail (Phase 5)
   # - grafana (Phase 6)
-  # - otel-collector (Phase 4)

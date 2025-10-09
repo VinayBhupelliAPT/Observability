@@ -6,7 +6,7 @@ import (
 	"log"
 
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -16,18 +16,19 @@ import (
 // TracerProvider holds the global tracer provider
 var TracerProvider *sdktrace.TracerProvider
 
-// InitTracing initializes OpenTelemetry tracing with stdout exporter
-// This prints traces to the console for learning purposes
+// InitTracing initializes OpenTelemetry tracing with OTLP exporter
+// This sends traces to OpenTelemetry Collector
 func InitTracing(serviceName, serviceVersion string) error {
 	ctx := context.Background()
 
-	// Step 1: Create stdout exporter
-	// This will print traces to the console in JSON format
-	exporter, err := stdouttrace.New(
-		stdouttrace.WithPrettyPrint(), // Makes JSON output readable
+	// Step 1: Create OTLP exporter (sends to Collector via gRPC)
+	exporter, err := otlptracegrpc.New(
+		ctx,
+		otlptracegrpc.WithEndpoint("localhost:4317"), // Collector gRPC endpoint
+		otlptracegrpc.WithInsecure(),                 // No TLS for local dev
 	)
 	if err != nil {
-		return fmt.Errorf("failed to create stdout exporter: %w", err)
+		return fmt.Errorf("failed to create OTLP exporter: %w", err)
 	}
 
 	// Step 2: Create resource with service information
@@ -75,7 +76,7 @@ func InitTracing(serviceName, serviceVersion string) error {
 	)
 
 	log.Printf("✅ Tracing initialized for service: %s (version: %s)", serviceName, serviceVersion)
-	log.Println("📊 Traces will be printed to console (stdout)")
+	log.Println("📊 Traces will be sent to OpenTelemetry Collector (localhost:4317)")
 	log.Println("🔗 Trace context propagation enabled (W3C Trace Context)")
 
 	return nil
