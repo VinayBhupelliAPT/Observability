@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"observability/services/shared"
+	"observability/services/shared/logging"
 	"observability/services/shared/telemetry"
 
 	"github.com/google/uuid"
@@ -18,6 +19,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
+	"go.uber.org/zap"
 )
 
 var rng = rand.New(rand.NewSource(time.Now().UnixNano()))
@@ -33,15 +35,26 @@ var (
 )
 
 func main() {
+	// Initialize logging FIRST
+	if err := logging.InitLogger("payment-service"); err != nil {
+		log.Fatalf("Failed to initialize logger: %v", err)
+	}
+	defer logging.Shutdown()
+
+	logging.Logger.Info("Starting Payment service",
+		zap.String("version", "1.0.0"),
+		zap.Int("port", 8082),
+	)
+
 	// Initialize tracing
 	if err := telemetry.InitTracing("payment-service", "1.0.0"); err != nil {
-		log.Fatalf("Failed to initialize tracing: %v", err)
+		logging.Logger.Fatal("Failed to initialize tracing", zap.Error(err))
 	}
 	defer telemetry.Shutdown(context.Background())
 
 	// Initialize metrics
 	if err := telemetry.InitMetrics("payment-service", "1.0.0"); err != nil {
-		log.Fatalf("Failed to initialize metrics: %v", err)
+		logging.Logger.Fatal("Failed to initialize metrics", zap.Error(err))
 	}
 	defer telemetry.ShutdownMetrics(context.Background())
 
@@ -63,14 +76,13 @@ func main() {
 	// Prometheus metrics endpoint
 	http.Handle("/metrics", promhttp.Handler())
 
-	// OLD WAY (Task 2.3 - No auto-instrumentation):
-	// http.HandleFunc("/payment/process", handleProcessPayment)
-	// http.HandleFunc("/health", handleHealth)
+	logging.Logger.Info("Payment Service ready",
+		zap.String("address", ":8082"),
+		zap.String("metrics_endpoint", "/metrics"),
+	)
 
-	log.Println("Payment Service starting on port 8082...")
-	log.Println("📊 Metrics available at http://localhost:8082/metrics")
 	if err := http.ListenAndServe(":8082", nil); err != nil {
-		log.Fatal(err)
+		logging.Logger.Fatal("Server failed", zap.Error(err))
 	}
 }
 
@@ -175,7 +187,11 @@ func handleProcessPayment(w http.ResponseWriter, r *http.Request) {
 		span.AddEvent("payment_successful")
 		span.SetStatus(codes.Ok, "payment successful")
 
-		log.Printf("Payment successful for order: %s, txn: %s", req.OrderID, resp.TxnID)
+		logging.WithTrace(r.Context()).Info("Payment approved",
+			zap.String("order_id", req.OrderID),
+			zap.String("transaction_id", resp.TxnID),
+			zap.Float64("amount", req.Amount),
+		)
 
 		// Task 3.3: Count successful payment
 		paymentsCounter.Add(r.Context(), 1,
@@ -200,7 +216,10 @@ func handleProcessPayment(w http.ResponseWriter, r *http.Request) {
 			),
 		)
 
-		log.Printf("Payment declined for order: %s", req.OrderID)
+		logging.WithTrace(r.Context()).Warn("Payment declined",
+			zap.String("order_id", req.OrderID),
+			zap.Float64("amount", req.Amount),
+		)
 	}
 
 	span.SetAttributes(

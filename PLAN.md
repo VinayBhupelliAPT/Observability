@@ -1794,65 +1794,553 @@ Phase 4: Service → OTLP → Collector → Tempo → Storage → Query API
 
 ---
 
-## Phase 5: Logging with Loki (Week 5)
+## Phase 5: Structured Logging with Zap & Loki (Week 5)
 
 ### Goal
-Implement structured logging and ship to Loki.
+Implement structured JSON logging with Zap, correlate logs with traces, and ship logs to Loki for aggregation and querying.
+
+### What You'll Learn
+
+**Key Concepts:**
+- **Structured Logging**: Logs as structured data (JSON) instead of plain text
+- **Zap**: High-performance structured logging library for Go
+- **Log Correlation**: Linking logs to traces via TraceID and SpanID
+- **Loki**: Log aggregation system by Grafana Labs (like Prometheus but for logs)
+- **Promtail**: Agent that ships logs from services to Loki
+
+**Why Structured Logging?**
+- Machine-readable (JSON format)
+- Easy to search and filter
+- Consistent structure across services
+- Can extract fields for analysis
+
+**Architecture:**
+```
+Your Services → Zap Logger (JSON) → Stdout → Promtail → Loki → Grafana
+     ↓                                                      ↓
+  Contains                                           Queryable with
+  TraceID/SpanID                                     LogQL
+```
+
+---
+
+### Understanding the Components
+
+**1. Why Zap?**
+
+| Feature | Standard log | Zap |
+|---------|-------------|-----|
+| **Format** | Plain text | Structured JSON |
+| **Performance** | Slow | Fast (zero allocation) |
+| **Searchability** | Grep only | Field-based queries |
+| **Trace correlation** | Manual | Built-in fields |
+
+**2. What is Structured Logging?**
+
+**Before (Unstructured):**
+```
+2024-01-01 10:00:00 Order order-123 created for product laptop with amount 999.99
+```
+Hard to parse, search, or analyze!
+
+**After (Structured with Zap):**
+```json
+{
+  "time": "2024-01-01T10:00:00Z",
+  "level": "info",
+  "msg": "Order created",
+  "service": "api-service",
+  "trace_id": "abc123...",
+  "span_id": "def456...",
+  "order_id": "order-123",
+  "product": "laptop",
+  "amount": 999.99
+}
+```
+Easy to search: `{service="api-service"} | json | order_id="order-123"`
+
+**3. What is Log Correlation?**
+
+Every log entry includes `trace_id` and `span_id` from OpenTelemetry:
+- Click on metric spike → See traces
+- Click on trace → See logs for that trace
+- All three pillars connected!
+
+**4. What is Loki?**
+
+- **Log aggregation system** by Grafana Labs
+- Similar to Prometheus but for logs
+- Indexes metadata (labels), not log content (cost-effective)
+- Integrates seamlessly with Grafana
+- Query language: **LogQL** (similar to PromQL)
+
+---
 
 ### Tasks
 
 #### Task 5.1: Install Logging Dependencies
+
+**Action:**
 ```bash
+# Zap structured logger
 go get go.uber.org/zap
-go get github.com/grafana/loki-client-go/loki
+
+# We'll add Loki client later (Task 5.6)
 ```
 
+**What Zap provides:**
+- `Logger` - Main logging interface
+- `SugaredLogger` - More convenient, slightly slower
+- JSON encoder for structured output
+- Multiple log levels (Debug, Info, Warn, Error, Fatal)
+- Field types for type-safe logging
+
+**Import path:**
+```go
+import "go.uber.org/zap"
+```
+
+---
+
 #### Task 5.2: Setup Structured Logging
+
 **File**: `services/shared/logging/logger.go`
 
-**Functionality:**
-- Initialize Zap logger (structured JSON logging)
-- Add fields: timestamp, level, service name, trace_id, span_id
-- Configure log levels (DEBUG, INFO, WARN, ERROR)
-- Helper functions for common log patterns
+**What We're Building:**
+- Initialize Zap logger with JSON encoding
+- Add service name as a default field
+- Helper function to extract trace info from context
+- Export logger for use in services
 
-#### Task 5.3: Correlate Logs with Traces
-**Updates**: Logger initialization
+**Code Pattern:**
 
-**Functionality:**
-- Extract TraceID and SpanID from context
-- Automatically add to log fields
-- Pattern:
 ```go
-func LogWithTrace(ctx context.Context, msg string) {
+package logging
+
+import (
+    "context"
+    "go.opentelemetry.io/otel/trace"
+    "go.uber.org/zap"
+    "go.uber.org/zap/zapcore"
+)
+
+var Logger *zap.Logger
+
+// InitLogger initializes the global Zap logger
+func InitLogger(serviceName string) error {
+    // Create production config (JSON output)
+    config := zap.NewProductionConfig()
+    
+    // Configure encoding
+    config.EncoderConfig.TimeKey = "time"
+    config.EncoderConfig.LevelKey = "level"
+    config.EncoderConfig.MessageKey = "msg"
+    config.EncoderConfig.EncodeTime = zapcore.ISO8601TimeEncoder
+    
+    // Build logger
+    logger, err := config.Build()
+    if err != nil {
+        return err
+    }
+    
+    // Add default fields (service name)
+    Logger = logger.With(
+        zap.String("service", serviceName),
+    )
+    
+    return nil
+}
+
+// WithTrace extracts trace context and returns logger with trace fields
+func WithTrace(ctx context.Context) *zap.Logger {
     span := trace.SpanFromContext(ctx)
-    logger.Info(msg,
+    if !span.SpanContext().IsValid() {
+        return Logger
+    }
+    
+    return Logger.With(
         zap.String("trace_id", span.SpanContext().TraceID().String()),
         zap.String("span_id", span.SpanContext().SpanID().String()),
     )
 }
+
+// Shutdown flushes any buffered log entries
+func Shutdown() error {
+    if Logger != nil {
+        return Logger.Sync()
+    }
+    return nil
+}
 ```
 
-#### Task 5.4: Add Comprehensive Logging
-**Updates**: All services
+**Key Functions:**
+- `InitLogger()` - Call once at service startup
+- `WithTrace(ctx)` - Adds trace info to log entries
+- `Shutdown()` - Flush logs before exit
 
-**Log Examples:**
-- Request received
-- Processing steps
-- Errors with stack traces
-- Business events (order created, payment processed)
-- Performance warnings
+**Configuration Options:**
 
-#### Task 5.5: Add Promtail for Log Collection
+| Config | Purpose | Value |
+|--------|---------|-------|
+| `EncoderConfig.TimeKey` | JSON key for timestamp | "time" |
+| `EncoderConfig.LevelKey` | JSON key for log level | "level" |
+| `EncoderConfig.MessageKey` | JSON key for message | "msg" |
+| `EncoderConfig.EncodeTime` | Time format | ISO8601 |
+| `With()` | Add default fields | service name |
+
+---
+
+#### Task 5.3: Initialize Logging in Services
+
+**Updates**: All service `main.go` files
+
+**Add to each service:**
+
+```go
+import (
+    "github.com/yourusername/observability/services/shared/logging"
+)
+
+func main() {
+    // Initialize logger (before anything else)
+    if err := logging.InitLogger("api-service"); err != nil {
+        log.Fatalf("Failed to initialize logger: %v", err)
+    }
+    defer logging.Shutdown()
+    
+    // Initialize telemetry (tracing, metrics)
+    // ... rest of your code
+    
+    logging.Logger.Info("Service started",
+        zap.String("version", "1.0.0"),
+        zap.Int("port", 8080),
+    )
+}
+```
+
+**What happens:**
+- Logs now output as JSON
+- Every log has `service` field
+- Structured format ready for Loki
+
+**Example Output:**
+```json
+{"time":"2024-01-01T10:00:00Z","level":"info","msg":"Service started","service":"api-service","version":"1.0.0","port":8080}
+```
+
+---
+
+#### Task 5.4: Add Comprehensive Logging Throughout Services
+
+**Updates**: All services' `main.go` and handlers
+
+**Logging Strategy:**
+
+| When to Log | Level | Example |
+|-------------|-------|---------|
+| Service lifecycle | Info | "Service started", "Shutting down" |
+| Request received | Info | "HTTP request received" |
+| Business events | Info | "Order created", "Payment processed" |
+| Validation failures | Warn | "Invalid request data" |
+| External call failures | Error | "Inventory service unavailable" |
+| Critical errors | Error | "Database connection lost" |
+
+**Code Examples by Service:**
+
+**API Service - Order Creation:**
+```go
+func handleOrders(w http.ResponseWriter, r *http.Request) {
+    ctx := r.Context()
+    
+    // Log request received (with trace)
+    logging.WithTrace(ctx).Info("Order request received",
+        zap.String("method", r.Method),
+        zap.String("endpoint", "/orders"),
+        zap.String("remote_addr", r.RemoteAddr),
+    )
+    
+    // ... decode request ...
+    
+    // Log validation
+    if req.Quantity <= 0 || req.Amount <= 0 {
+        logging.WithTrace(ctx).Warn("Invalid order data",
+            zap.Int("quantity", req.Quantity),
+            zap.Float64("amount", req.Amount),
+        )
+        http.Error(w, "Invalid order data", http.StatusBadRequest)
+        return
+    }
+    
+    // Log order creation
+    order := shared.Order{
+        ID: uuid.New().String(),
+        // ...
+    }
+    
+    logging.WithTrace(ctx).Info("Order created",
+        zap.String("order_id", order.ID),
+        zap.String("product", order.Product),
+        zap.Int("quantity", order.Quantity),
+        zap.Float64("amount", order.Amount),
+    )
+    
+    // Log inventory check
+    inventoryAvailable, err := checkInventory(ctx, order.Product, order.Quantity)
+    if err != nil {
+        logging.WithTrace(ctx).Error("Inventory check failed",
+            zap.String("order_id", order.ID),
+            zap.Error(err),
+        )
+        // ... handle error
+    }
+    
+    if !inventoryAvailable {
+        logging.WithTrace(ctx).Warn("Insufficient inventory",
+            zap.String("order_id", order.ID),
+            zap.String("product", order.Product),
+            zap.Int("quantity", order.Quantity),
+        )
+        // ... handle insufficient inventory
+    }
+    
+    // Log successful completion
+    logging.WithTrace(ctx).Info("Order completed successfully",
+        zap.String("order_id", order.ID),
+        zap.String("status", "completed"),
+        zap.Duration("processing_time", time.Since(start)),
+    )
+}
+```
+
+**Inventory Service:**
+```go
+func handleCheckInventory(w http.ResponseWriter, r *http.Request) {
+    ctx := r.Context()
+    
+    logging.WithTrace(ctx).Info("Inventory check request",
+        zap.String("endpoint", "/inventory/check"),
+    )
+    
+    // ... decode request ...
+    
+    available := inventory.stock[req.Product] >= req.Quantity
+    
+    logging.WithTrace(ctx).Info("Inventory checked",
+        zap.String("product", req.Product),
+        zap.Int("requested", req.Quantity),
+        zap.Int("available", inventory.stock[req.Product]),
+        zap.Bool("sufficient", available),
+    )
+    
+    // ... send response
+}
+```
+
+**Payment Service:**
+```go
+func handleProcessPayment(w http.ResponseWriter, r *http.Request) {
+    ctx := r.Context()
+    
+    logging.WithTrace(ctx).Info("Payment processing started",
+        zap.String("order_id", req.OrderID),
+        zap.Float64("amount", req.Amount),
+    )
+    
+    // Simulate processing
+    success := rng.Float64() < 0.9
+    
+    if success {
+        logging.WithTrace(ctx).Info("Payment approved",
+            zap.String("order_id", req.OrderID),
+            zap.Float64("amount", req.Amount),
+        )
+    } else {
+        logging.WithTrace(ctx).Warn("Payment declined",
+            zap.String("order_id", req.OrderID),
+            zap.Float64("amount", req.Amount),
+            zap.String("reason", "Insufficient funds"),
+        )
+    }
+}
+```
+
+**Database Operations (API Service):**
+```go
+func saveOrder(ctx context.Context, order shared.Order) error {
+    logging.WithTrace(ctx).Info("Saving order to database",
+        zap.String("order_id", order.ID),
+    )
+    
+    _, err := shared.DB.Exec(`INSERT INTO orders ...`, ...)
+    
+    if err != nil {
+        logging.WithTrace(ctx).Error("Failed to save order",
+            zap.String("order_id", order.ID),
+            zap.Error(err),
+        )
+        return err
+    }
+    
+    logging.WithTrace(ctx).Info("Order saved successfully",
+        zap.String("order_id", order.ID),
+    )
+    return nil
+}
+```
+
+**Error Handling Pattern:**
+```go
+if err != nil {
+    logging.WithTrace(ctx).Error("Operation failed",
+        zap.Error(err),                    // Error message
+        zap.String("operation", "check_inventory"),
+        zap.String("order_id", orderID),
+        zap.Stack("stack"),                 // Stack trace
+    )
+}
+```
+
+**Best Practices:**
+- ✅ Always use `WithTrace(ctx)` to include trace info
+- ✅ Add relevant context fields (order_id, product, amount)
+- ✅ Use appropriate log levels
+- ✅ Include errors with `zap.Error(err)`
+- ✅ Add stack traces for critical errors with `zap.Stack()`
+- ❌ Don't log sensitive data (passwords, credit cards)
+- ❌ Don't log at trace level in loops (performance)
+
+---
+
+#### Task 5.5: Test Structured Logging
+
+**Actions:**
+
+**1. Start All Services:**
+```bash
+# Terminal 1
+go run services/api/main.go
+
+# Terminal 2
+go run services/inventory/main.go
+
+# Terminal 3
+go run services/payment/main.go
+```
+
+**2. Create Test Orders:**
+```bash
+curl -X POST http://localhost:8080/orders \
+  -H "Content-Type: application/json" \
+  -d '{"product":"laptop","quantity":1,"amount":999.99}'
+```
+
+**3. Observe JSON Logs:**
+
+You should see structured logs like:
+```json
+{"time":"2024-01-01T10:00:00Z","level":"info","msg":"Order request received","service":"api-service","trace_id":"abc123...","span_id":"def456...","method":"POST","endpoint":"/orders"}
+
+{"time":"2024-01-01T10:00:00.100Z","level":"info","msg":"Order created","service":"api-service","trace_id":"abc123...","span_id":"def456...","order_id":"uuid-123","product":"laptop","quantity":1,"amount":999.99}
+
+{"time":"2024-01-01T10:00:00.150Z","level":"info","msg":"Inventory checked","service":"inventory-service","trace_id":"abc123...","span_id":"xyz789...","product":"laptop","requested":1,"available":10,"sufficient":true}
+
+{"time":"2024-01-01T10:00:00.200Z","level":"info","msg":"Payment approved","service":"payment-service","trace_id":"abc123...","span_id":"pqr321...","order_id":"uuid-123","amount":999.99}
+```
+
+**4. Key Observations:**
+- ✅ Same `trace_id` across all services for one request
+- ✅ Different `span_id` for each operation
+- ✅ Structured fields easy to search
+- ✅ JSON format ready for Loki ingestion
+
+---
+
+#### Task 5.6: Add Loki to Docker Compose
+
 **Updates**: `docker-compose.yml`
 
-**Additions:**
-- Promtail container
+**Add Loki Service:**
+```yaml
+loki:
+  image: grafana/loki:latest
+  container_name: observability-loki
+  ports:
+    - "3100:3100"
+  volumes:
+    - ./configs/loki.yml:/etc/loki/local-config.yaml
+    - loki-data:/loki
+  command: -config.file=/etc/loki/local-config.yaml
+  networks:
+    - observability-network
 
-**New File**: `promtail-config.yml`
+volumes:
+  loki-data:
+```
+
+**New File**: `configs/loki.yml`
+
+```yaml
+auth_enabled: false
+
+server:
+  http_listen_port: 3100
+
+common:
+  path_prefix: /loki
+  storage:
+    filesystem:
+      chunks_directory: /loki/chunks
+      rules_directory: /loki/rules
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+
+schema_config:
+  configs:
+    - from: 2024-01-01
+      store: boltdb-shipper
+      object_store: filesystem
+      schema: v11
+      index:
+        prefix: index_
+        period: 24h
+
+limits_config:
+  retention_period: 168h  # Keep logs for 7 days
+```
+
+---
+
+#### Task 5.7: Add Promtail for Log Collection
+
+**Updates**: `docker-compose.yml`
+
+**Add Promtail Service:**
+```yaml
+promtail:
+  image: grafana/promtail:latest
+  container_name: observability-promtail
+  volumes:
+    - ./configs/promtail.yml:/etc/promtail/config.yml
+    - /var/lib/docker/containers:/var/lib/docker/containers:ro
+    - /var/run/docker.sock:/var/run/docker.sock
+  command: -config.file=/etc/promtail/config.yml
+  networks:
+    - observability-network
+  depends_on:
+    - loki
+```
+
+**New File**: `configs/promtail.yml`
+
 ```yaml
 server:
   http_listen_port: 9080
+  grpc_listen_port: 0
+
+positions:
+  filename: /tmp/positions.yaml
 
 clients:
   - url: http://loki:3100/loki/api/v1/push
@@ -1861,49 +2349,303 @@ scrape_configs:
   - job_name: containers
     docker_sd_configs:
       - host: unix:///var/run/docker.sock
+        refresh_interval: 5s
+    
     relabel_configs:
+      # Extract container name
       - source_labels: ['__meta_docker_container_name']
+        regex: '/(.*)'
         target_label: 'container'
+      
+      # Extract container ID
+      - source_labels: ['__meta_docker_container_id']
+        target_label: 'container_id'
+    
+    # Parse JSON logs
+    pipeline_stages:
+      - json:
+          expressions:
+            level: level
+            msg: msg
+            service: service
+            trace_id: trace_id
+            span_id: span_id
+      
+      - labels:
+          level:
+          service:
 ```
 
-#### Task 5.6: Add Loki to Docker Compose
+**What Promtail Does:**
+- Scrapes logs from Docker containers
+- Parses JSON structured logs
+- Extracts fields as labels (service, level, trace_id)
+- Ships logs to Loki
+
+---
+
+#### Task 5.8: Containerize Services (for Automatic Log Collection)
+
+**Problem**: Promtail scrapes Docker container logs, but if your services run on the host (via `go run`), Promtail can't access their logs.
+
+**Solution**: Run services in Docker containers so Promtail can automatically collect logs.
+
+**Files to Create:**
+
+1. **`services/api/Dockerfile`**:
+```dockerfile
+FROM golang:1.21-alpine
+WORKDIR /app
+COPY go.mod go.sum ./
+RUN go mod download
+COPY services/ ./services/
+COPY init.sql ./
+RUN go build -o api-service ./services/api/main.go
+EXPOSE 8080
+CMD ["./api-service"]
+```
+
+2. **`services/inventory/Dockerfile`** (similar structure)
+3. **`services/payment/Dockerfile`** (similar structure)
+
 **Updates**: `docker-compose.yml`
 
-**Additions:**
-- Loki container (port 3100)
-
-**New File**: `loki-config.yml`
+Add services section:
 ```yaml
-auth_enabled: false
-
-server:
-  http_listen_port: 3100
-
-common:
-  path_prefix: /tmp/loki
-  storage:
-    filesystem:
-      chunks_directory: /tmp/loki/chunks
-      rules_directory: /tmp/loki/rules
-
-schema_config:
-  configs:
-    - from: 2020-10-24
-      store: boltdb-shipper
-      object_store: filesystem
-      schema: v11
-      index:
-        prefix: index_
-        period: 24h
+api-service:
+  build:
+    context: .
+    dockerfile: services/api/Dockerfile
+  container_name: observability-api
+  ports:
+    - "8080:8080"
+  environment:
+    - OTEL_EXPORTER_OTLP_ENDPOINT=otel-collector:4317
+    - DB_HOST=postgres
+    - DB_PORT=5432
+    - INVENTORY_SERVICE_URL=http://inventory-service:8081
+    - PAYMENT_SERVICE_URL=http://payment-service:8082
 ```
 
-#### Task 5.7: Test Log Collection
-**Actions:**
-- Generate various log levels
-- Verify logs in Loki (use LogCLI or Grafana)
-- Test log queries by service, level, trace_id
+**Code Updates for Environment Variables:**
 
-**Deliverable:** All service logs flowing to Loki with trace correlation
+1. **`services/shared/telemetry/tracing.go`**:
+```go
+// Use environment variable for collector endpoint
+endpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+if endpoint == "" {
+    endpoint = "localhost:4317" // Default for host
+}
+```
+
+2. **`services/shared/db.go`**:
+```go
+// Use environment variables for database config
+host := os.Getenv("DB_HOST")
+if host == "" {
+    host = "localhost" // Default
+}
+```
+
+3. **`services/api/main.go`**:
+```go
+// Use environment variables for service URLs
+func getInventoryServiceURL() string {
+    url := os.Getenv("INVENTORY_SERVICE_URL")
+    if url == "" {
+        return "http://localhost:8081" // Default
+    }
+    return url
+}
+```
+
+**Update Prometheus Config** (`configs/prometheus.yml`):
+```yaml
+scrape_configs:
+  - job_name: "api-service"
+    static_configs:
+      - targets: ["api-service:8080"]  # Use container name
+```
+
+**Why This Works:**
+- Services run inside Docker containers
+- Container stdout/stderr → Docker logs
+- Promtail scrapes Docker logs automatically
+- Logs appear in Loki immediately!
+
+---
+
+#### Task 5.9: Test Complete Logging Stack
+
+**Step 1: Build and Start All Services**
+```bash
+# Build and start everything (will take a few minutes first time)
+docker-compose up -d --build
+
+# Check all containers are running
+docker-compose ps
+```
+
+**Step 2: Verify Services**
+```bash
+# Should see all services running
+docker ps
+```
+
+**Step 3: Generate Logs**
+```bash
+# Create several orders
+for i in {1..10}; do
+  curl -X POST http://localhost:8080/orders \
+    -H "Content-Type: application/json" \
+    -d '{"product":"laptop","quantity":1,"amount":999.99}'
+  sleep 1
+done
+```
+
+**Step 4: Check Logs in Containers**
+```bash
+# View API service logs (should be JSON)
+docker logs observability-api | tail -20
+
+# Should see structured JSON logs with trace_id
+```
+
+**Step 5: Query Loki (logs should appear automatically!)**
+
+```bash
+# Check labels (should see service names)
+curl -s http://localhost:3100/loki/api/v1/labels | jq
+
+# Get recent logs from api-service
+curl -G -s "http://localhost:3100/loki/api/v1/query_range" \
+  --data-urlencode 'query={service="api-service"}' \
+  | jq
+
+# Get error logs
+curl -G -s "http://localhost:3100/loki/api/v1/query_range" \
+  --data-urlencode 'query={level="error"}' \
+  | jq
+
+# Get logs for specific trace_id (copy from service logs)
+curl -G -s "http://localhost:3100/loki/api/v1/query_range" \
+  --data-urlencode 'query={trace_id="<YOUR_TRACE_ID>"}' \
+  | jq
+```
+
+**Step 6: LogQL Queries (in Grafana later)**
+
+```logql
+# All logs from api-service
+{service="api-service"}
+
+# Error logs from all services
+{level="error"}
+
+# Logs for specific trace
+{trace_id="abc123..."}
+
+# Logs containing "payment declined"
+{service="payment-service"} |= "declined"
+
+# Count errors per service
+sum by (service) (count_over_time({level="error"}[5m]))
+```
+
+**Troubleshooting:**
+
+| Problem | Solution |
+|---------|----------|
+| No logs in Loki | Check `docker logs observability-promtail` for errors |
+| Build fails | Run `go mod tidy` then rebuild |
+| Services can't connect | Verify all containers in same network |
+| Old host services still running | Stop them: `pkill -f "go run"` |
+
+---
+
+### Deliverable
+
+By end of Phase 5, you'll have:
+- ✅ Zap structured logging in all services
+- ✅ JSON log output with trace correlation
+- ✅ Loki storing logs persistently
+- ✅ Promtail collecting logs from containers
+- ✅ Ability to query logs by service, level, trace_id
+- ✅ Foundation for Grafana log visualization
+
+**What Changed from Standard Logging:**
+```
+Before: Plain text logs → grep → manual analysis
+After:  JSON logs → Loki → LogQL queries → Grafana
+```
+
+**Next Phase:** Integrate Grafana to visualize metrics, traces, and logs together
+
+---
+
+### Quick Reference - Phase 5 Concepts
+
+| Concept | What It Is | Example |
+|---------|-----------|---------|
+| **Structured Logging** | Logs as JSON with fields | `{"level":"info","msg":"Order created","order_id":"123"}` |
+| **Zap** | Go logging library | `logger.Info("message", zap.String("key", "value"))` |
+| **Log Correlation** | Linking logs to traces | trace_id + span_id in every log |
+| **Loki** | Log aggregation system | Like Prometheus but for logs |
+| **Promtail** | Log shipper | Collects logs from containers → Loki |
+| **LogQL** | Loki query language | `{service="api"} |= "error"` |
+| **Label** | Indexed metadata | service, level, container |
+| **Field** | Log content | order_id, amount, product |
+
+---
+
+### Architecture Diagram
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                    Your Services (Host)                      │
+│                                                              │
+│  ┌──────────┐     ┌────────────┐     ┌──────────┐          │
+│  │   API    │────→│ Inventory  │     │ Payment  │          │
+│  │  :8080   │     │   :8081    │←────│  :8082   │          │
+│  └────┬─────┘     └──────┬─────┘     └────┬─────┘          │
+│       │ Zap Logger       │ Zap Logger      │ Zap Logger     │
+│       ├─ JSON to stdout  ├─ JSON to stdout ├─ JSON to stdout│
+│       │ with trace_id    │ with trace_id   │ with trace_id  │
+└───────┼──────────────────┼─────────────────┼────────────────┘
+        ↓                  ↓                 ↓
+    ┌───────────────────────────────────────────┐
+    │            Docker Logs                     │
+    │  (JSON structured logs from containers)   │
+    └─────────────────┬─────────────────────────┘
+                      │
+                      ↓ scrapes
+            ┌──────────────────┐
+            │    Promtail      │  ← Collects logs
+            │     :9080        │  ← Parses JSON
+            └─────────┬────────┘  ← Extracts labels
+                      │
+                      │ HTTP push
+                      ↓
+            ┌──────────────────┐
+            │      Loki        │  ← Stores logs
+            │     :3100        │  ← Indexes labels
+            └─────────┬────────┘  ← Queryable via LogQL
+                      │
+                      ↓ query
+            ┌──────────────────┐
+            │    Grafana       │  ← Visualize (Phase 6)
+            │     :3000        │  ← Correlate with traces
+            └──────────────────┘
+```
+
+**Log Flow:**
+1. Service → Zap → JSON to stdout
+2. Docker → Captures stdout
+3. Promtail → Scrapes Docker logs
+4. Loki → Stores and indexes
+5. Grafana → Query and visualize (Phase 6)
+
+---
 
 ---
 

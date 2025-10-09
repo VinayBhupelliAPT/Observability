@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"observability/services/shared"
+	"observability/services/shared/logging"
 	"observability/services/shared/telemetry"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -17,6 +18,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
+	"go.uber.org/zap"
 )
 
 // In-memory inventory storage
@@ -53,15 +55,26 @@ func init() {
 }
 
 func main() {
+	// Initialize logging FIRST
+	if err := logging.InitLogger("inventory-service"); err != nil {
+		log.Fatalf("Failed to initialize logger: %v", err)
+	}
+	defer logging.Shutdown()
+
+	logging.Logger.Info("Starting Inventory service",
+		zap.String("version", "1.0.0"),
+		zap.Int("port", 8081),
+	)
+
 	// Initialize tracing
 	if err := telemetry.InitTracing("inventory-service", "1.0.0"); err != nil {
-		log.Fatalf("Failed to initialize tracing: %v", err)
+		logging.Logger.Fatal("Failed to initialize tracing", zap.Error(err))
 	}
 	defer telemetry.Shutdown(context.Background())
 
 	// Initialize metrics
 	if err := telemetry.InitMetrics("inventory-service", "1.0.0"); err != nil {
-		log.Fatalf("Failed to initialize metrics: %v", err)
+		logging.Logger.Fatal("Failed to initialize metrics", zap.Error(err))
 	}
 	defer telemetry.ShutdownMetrics(context.Background())
 
@@ -88,15 +101,13 @@ func main() {
 	// Prometheus metrics endpoint
 	http.Handle("/metrics", promhttp.Handler())
 
-	// OLD WAY (Task 2.3 - No auto-instrumentation):
-	// http.HandleFunc("/inventory/check", handleCheckInventory)
-	// http.HandleFunc("/inventory/reserve", handleReserveInventory)
-	// http.HandleFunc("/health", handleHealth)
+	logging.Logger.Info("Inventory Service ready",
+		zap.String("address", ":8081"),
+		zap.String("metrics_endpoint", "/metrics"),
+	)
 
-	log.Println("Inventory Service starting on port 8081...")
-	log.Println("📊 Metrics available at http://localhost:8081/metrics")
 	if err := http.ListenAndServe(":8081", nil); err != nil {
-		log.Fatal(err)
+		logging.Logger.Fatal("Server failed", zap.Error(err))
 	}
 }
 
@@ -200,7 +211,9 @@ func handleCheckInventory(w http.ResponseWriter, r *http.Request) {
 		resp.Available = false
 		resp.Message = "Product not found"
 		span.SetStatus(codes.Error, "product not found")
-		log.Printf("Product not found: %s", req.Product)
+		logging.WithTrace(r.Context()).Warn("Product not found",
+			zap.String("product", req.Product),
+		)
 		// Task 3.3: Count inventory check
 		inventoryChecksCounter.Add(r.Context(), 1,
 			metric.WithAttributes(
@@ -213,7 +226,12 @@ func handleCheckInventory(w http.ResponseWriter, r *http.Request) {
 		resp.Message = "Insufficient stock"
 		span.SetStatus(codes.Error, "insufficient stock")
 		span.AddEvent("insufficient_stock")
-		log.Printf("Insufficient stock for %s: requested %d, available %d", req.Product, req.Quantity, currentStock)
+		logging.WithTrace(r.Context()).Info("Inventory checked",
+			zap.String("product", req.Product),
+			zap.Int("requested", req.Quantity),
+			zap.Int("available", currentStock),
+			zap.Bool("sufficient", false),
+		)
 		// Task 3.3: Count inventory check
 		inventoryChecksCounter.Add(r.Context(), 1,
 			metric.WithAttributes(

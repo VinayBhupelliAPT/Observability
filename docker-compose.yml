@@ -70,16 +70,91 @@ services:
     depends_on:
       - tempo
 
+  # Loki - Log aggregation system
+  loki:
+    image: grafana/loki:latest
+    container_name: observability-loki
+    ports:
+      - "3100:3100"   # Loki HTTP API
+    volumes:
+      - ./configs/loki.yml:/etc/loki/local-config.yaml
+      - loki-data:/loki
+    command: -config.file=/etc/loki/local-config.yaml
+
+  # Promtail - Log collection agent
+  promtail:
+    image: grafana/promtail:latest
+    container_name: observability-promtail
+    volumes:
+      - ./configs/promtail.yml:/etc/promtail/config.yml
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: -config.file=/etc/promtail/config.yml
+    depends_on:
+      - loki
+
+  # API Service
+  api-service:
+    build:
+      context: .
+      dockerfile: services/api/Dockerfile
+    container_name: observability-api
+    ports:
+      - "8080:8080"
+    environment:
+      - OTEL_EXPORTER_OTLP_ENDPOINT=otel-collector:4317
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_USER=admin
+      - DB_PASSWORD=admin123
+      - DB_NAME=orders_db
+      - INVENTORY_SERVICE_URL=http://inventory-service:8081
+      - PAYMENT_SERVICE_URL=http://payment-service:8082
+    depends_on:
+      postgres:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+      inventory-service:
+        condition: service_started
+      payment-service:
+        condition: service_started
+
+  # Inventory Service
+  inventory-service:
+    build:
+      context: .
+      dockerfile: services/inventory/Dockerfile
+    container_name: observability-inventory
+    ports:
+      - "8081:8081"
+    environment:
+      - OTEL_EXPORTER_OTLP_ENDPOINT=otel-collector:4317
+    depends_on:
+      - otel-collector
+
+  # Payment Service
+  payment-service:
+    build:
+      context: .
+      dockerfile: services/payment/Dockerfile
+    container_name: observability-payment
+    ports:
+      - "8082:8082"
+    environment:
+      - OTEL_EXPORTER_OTLP_ENDPOINT=otel-collector:4317
+    depends_on:
+      - otel-collector
+
 volumes:
   postgres-data:
   prometheus-data:
   tempo-data:
+  loki-data:
 
 networks:
   default:
     name: observability-network
 
 # Future services will be added in later phases:
-  # - loki (Phase 5)
-  # - promtail (Phase 5)
   # - grafana (Phase 6)

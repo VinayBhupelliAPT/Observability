@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
 	"observability/services/shared"
+	"observability/services/shared/logging"
 	"observability/services/shared/telemetry"
 
 	"github.com/google/uuid"
@@ -19,12 +21,25 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
+	"go.uber.org/zap"
 )
 
-const (
-	inventoryServiceURL = "http://localhost:8081"
-	paymentServiceURL   = "http://localhost:8082"
-)
+// Service URLs - use environment variables or defaults
+func getInventoryServiceURL() string {
+	url := os.Getenv("INVENTORY_SERVICE_URL")
+	if url == "" {
+		return "http://localhost:8081" // Default for running on host
+	}
+	return url
+}
+
+func getPaymentServiceURL() string {
+	url := os.Getenv("PAYMENT_SERVICE_URL")
+	if url == "" {
+		return "http://localhost:8082" // Default for running on host
+	}
+	return url
+}
 
 // CreateOrderRequest represents the incoming order request
 type CreateOrderRequest struct {
@@ -46,15 +61,26 @@ var (
 )
 
 func main() {
-	// Initialize tracing FIRST
+	// Initialize logging FIRST
+	if err := logging.InitLogger("api-service"); err != nil {
+		log.Fatalf("Failed to initialize logger: %v", err)
+	}
+	defer logging.Shutdown()
+
+	logging.Logger.Info("Starting API service",
+		zap.String("version", "1.0.0"),
+		zap.Int("port", 8080),
+	)
+
+	// Initialize tracing
 	if err := telemetry.InitTracing("api-service", "1.0.0"); err != nil {
-		log.Fatalf("Failed to initialize tracing: %v", err)
+		logging.Logger.Fatal("Failed to initialize tracing", zap.Error(err))
 	}
 	defer telemetry.Shutdown(context.Background())
 
 	// Initialize metrics
 	if err := telemetry.InitMetrics("api-service", "1.0.0"); err != nil {
-		log.Fatalf("Failed to initialize metrics: %v", err)
+		logging.Logger.Fatal("Failed to initialize metrics", zap.Error(err))
 	}
 	defer telemetry.ShutdownMetrics(context.Background())
 
@@ -63,7 +89,7 @@ func main() {
 
 	// Initialize database connection
 	if err := shared.InitDB(); err != nil {
-		log.Fatalf("Failed to initialize database: %v", err)
+		logging.Logger.Fatal("Failed to initialize database", zap.Error(err))
 	}
 	defer shared.CloseDB()
 
@@ -88,10 +114,13 @@ func main() {
 	// This exposes metrics in Prometheus format for scraping
 	http.Handle("/metrics", promhttp.Handler())
 
-	log.Println("API Service starting on port 8080...")
-	log.Println("📊 Metrics available at http://localhost:8080/metrics")
+	logging.Logger.Info("API Service ready",
+		zap.String("address", ":8080"),
+		zap.String("metrics_endpoint", "/metrics"),
+	)
+
 	if err := http.ListenAndServe(":8080", nil); err != nil {
-		log.Fatal(err)
+		logging.Logger.Fatal("Server failed", zap.Error(err))
 	}
 }
 
@@ -205,6 +234,11 @@ func createOrder(w http.ResponseWriter, r *http.Request) {
 	// Validate request (create a span for validation)
 	ctx, validateSpan := tracer.Start(ctx, "validate_order")
 	if req.Product == "" || req.Quantity <= 0 || req.Amount <= 0 {
+		logging.WithTrace(ctx).Warn("Invalid order data",
+			zap.String("product", req.Product),
+			zap.Int("quantity", req.Quantity),
+			zap.Float64("amount", req.Amount),
+		)
 		validateSpan.SetStatus(codes.Error, "invalid order data")
 		validateSpan.End()
 		span.SetStatus(codes.Error, "validation failed")
@@ -231,12 +265,20 @@ func createOrder(w http.ResponseWriter, r *http.Request) {
 		attribute.Float64("order.amount", order.Amount),
 	)
 
-	log.Printf("Creating order: %s for product: %s, quantity: %d", order.ID, order.Product, order.Quantity)
+	logging.WithTrace(ctx).Info("Order created",
+		zap.String("order_id", order.ID),
+		zap.String("product", order.Product),
+		zap.Int("quantity", order.Quantity),
+		zap.Float64("amount", order.Amount),
+	)
 
 	// Check inventory (pass context!)
 	inventoryAvailable, err := checkInventory(ctx, order.Product, order.Quantity)
 	if err != nil {
-		log.Printf("Error checking inventory: %v", err)
+		logging.WithTrace(ctx).Error("Inventory check failed",
+			zap.String("order_id", order.ID),
+			zap.Error(err),
+		)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "inventory check failed")
 		order.Status = "failed"
@@ -246,7 +288,11 @@ func createOrder(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !inventoryAvailable {
-		log.Printf("Insufficient inventory for order: %s", order.ID)
+		logging.WithTrace(ctx).Warn("Insufficient inventory",
+			zap.String("order_id", order.ID),
+			zap.String("product", order.Product),
+			zap.Int("quantity", order.Quantity),
+		)
 		order.Status = "failed - insufficient inventory"
 		span.AddEvent("insufficient_inventory")
 		span.SetStatus(codes.Error, "insufficient inventory")
@@ -265,7 +311,10 @@ func createOrder(w http.ResponseWriter, r *http.Request) {
 	// Process payment (pass context!)
 	paymentSuccess, err := processPayment(ctx, order.ID, order.Amount)
 	if err != nil {
-		log.Printf("Error processing payment: %v", err)
+		logging.WithTrace(ctx).Error("Payment processing failed",
+			zap.String("order_id", order.ID),
+			zap.Error(err),
+		)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "payment processing failed")
 		order.Status = "failed"
@@ -275,7 +324,10 @@ func createOrder(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !paymentSuccess {
-		log.Printf("Payment failed for order: %s", order.ID)
+		logging.WithTrace(ctx).Warn("Payment declined",
+			zap.String("order_id", order.ID),
+			zap.Float64("amount", order.Amount),
+		)
 		order.Status = "failed - payment declined"
 		span.AddEvent("payment_declined")
 		span.SetStatus(codes.Error, "payment declined")
@@ -293,11 +345,13 @@ func createOrder(w http.ResponseWriter, r *http.Request) {
 
 	// Order successful
 	order.Status = "completed"
-	log.Printf("Order completed successfully: %s", order.ID)
 
 	// Save to database (pass context!)
 	if err := saveOrder(ctx, order); err != nil {
-		log.Printf("Error saving order: %v", err)
+		logging.WithTrace(ctx).Error("Failed to save order",
+			zap.String("order_id", order.ID),
+			zap.Error(err),
+		)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "failed to save order")
 		// Task 3.3: Count failed order
@@ -310,6 +364,11 @@ func createOrder(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to save order"})
 		return
 	}
+
+	logging.WithTrace(ctx).Info("Order completed successfully",
+		zap.String("order_id", order.ID),
+		zap.String("status", "completed"),
+	)
 
 	// Task 3.3: Count successful order
 	ordersCounter.Add(ctx, 1,
@@ -474,7 +533,7 @@ func checkInventory(ctx context.Context, product string, quantity int) (bool, er
 
 	// Create request with context (IMPORTANT for propagation!)
 	req, err := http.NewRequestWithContext(ctx, "POST",
-		inventoryServiceURL+"/inventory/check",
+		getInventoryServiceURL()+"/inventory/check",
 		bytes.NewBuffer(jsonData),
 	)
 	if err != nil {
@@ -551,7 +610,7 @@ func processPayment(ctx context.Context, orderID string, amount float64) (bool, 
 
 	// Create request with context (IMPORTANT for propagation!)
 	req, err := http.NewRequestWithContext(ctx, "POST",
-		paymentServiceURL+"/payment/process",
+		getPaymentServiceURL()+"/payment/process",
 		bytes.NewBuffer(jsonData),
 	)
 	if err != nil {

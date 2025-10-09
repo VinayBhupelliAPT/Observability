@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
@@ -22,10 +23,16 @@ func InitTracing(serviceName, serviceVersion string) error {
 	ctx := context.Background()
 
 	// Step 1: Create OTLP exporter (sends to Collector via gRPC)
+	// Use environment variable or default to localhost
+	endpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+	if endpoint == "" {
+		endpoint = "localhost:4317" // Default for running on host
+	}
+
 	exporter, err := otlptracegrpc.New(
 		ctx,
-		otlptracegrpc.WithEndpoint("localhost:4317"), // Collector gRPC endpoint
-		otlptracegrpc.WithInsecure(),                 // No TLS for local dev
+		otlptracegrpc.WithEndpoint(endpoint), // Collector gRPC endpoint
+		otlptracegrpc.WithInsecure(),         // No TLS for local dev
 	)
 	if err != nil {
 		return fmt.Errorf("failed to create OTLP exporter: %w", err)
@@ -76,7 +83,7 @@ func InitTracing(serviceName, serviceVersion string) error {
 	)
 
 	log.Printf("✅ Tracing initialized for service: %s (version: %s)", serviceName, serviceVersion)
-	log.Println("📊 Traces will be sent to OpenTelemetry Collector (localhost:4317)")
+	log.Printf("📊 Traces will be sent to OpenTelemetry Collector (%s)", endpoint)
 	log.Println("🔗 Trace context propagation enabled (W3C Trace Context)")
 
 	return nil

@@ -5,28 +5,28 @@ global:
 
 # Scrape configurations
 scrape_configs:
-  # API Service
+  # API Service (containerized)
   - job_name: "api-service"
     static_configs:
-      - targets: ["host.docker.internal:8080"]
+      - targets: ["api-service:8080"]
         labels:
           service: "api"
           environment: "dev"
     metrics_path: "/metrics"
 
-  # Inventory Service
+  # Inventory Service (containerized)
   - job_name: "inventory-service"
     static_configs:
-      - targets: ["host.docker.internal:8081"]
+      - targets: ["inventory-service:8081"]
         labels:
           service: "inventory"
           environment: "dev"
     metrics_path: "/metrics"
 
-  # Payment Service
+  # Payment Service (containerized)
   - job_name: "payment-service"
     static_configs:
-      - targets: ["host.docker.internal:8082"]
+      - targets: ["payment-service:8082"]
         labels:
           service: "payment"
           environment: "dev"
