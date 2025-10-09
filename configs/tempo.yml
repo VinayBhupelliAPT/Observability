@@ -16,6 +16,26 @@ ingester:
   max_block_bytes: 1_000_000
   max_block_duration: 5m
 
+# Metrics generator - enables service graphs
+metrics_generator:
+  registry:
+    external_labels:
+      source: tempo
+      cluster: docker-compose
+  storage:
+    path: /var/tempo/generator/wal
+    remote_write:
+      - url: http://prometheus:9090/api/v1/write
+        send_exemplars: true
+  processor:
+    service_graphs:
+      dimensions:
+        - resource.service.name
+    span_metrics:
+      dimensions:
+        - resource.service.name
+        - span.name
+
 compactor:
   compaction:
     block_retention: 1h

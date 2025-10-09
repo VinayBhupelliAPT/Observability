@@ -43,6 +43,8 @@ services:
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
+      - '--enable-feature=remote-write-receiver'
+      - '--enable-feature=exemplar-storage'
 
   # Tempo - Distributed tracing backend
   tempo:
@@ -146,15 +148,31 @@ services:
     depends_on:
       - otel-collector
 
+  # Grafana - Visualization & Dashboards (Phase 6)
+  grafana:
+    image: grafana/grafana:latest
+    container_name: observability-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
+      - GF_AUTH_DISABLE_LOGIN_FORM=true
+    volumes:
+      - ./configs/grafana/datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+      - loki
+      - tempo
+
 volumes:
   postgres-data:
   prometheus-data:
   tempo-data:
   loki-data:
+  grafana-data:
 
 networks:
   default:
     name: observability-network
-
-# Future services will be added in later phases:
-  # - grafana (Phase 6)

@@ -2649,35 +2649,146 @@ After:  JSON logs → Loki → LogQL queries → Grafana
 
 ---
 
-## Phase 6: Grafana Visualization (Week 6)
+## Phase 6: Grafana Visualization & Complete Observability (Week 6)
 
 ### Goal
-Create comprehensive dashboards and enable observability drilldowns.
+Set up Grafana to visualize metrics, traces, and logs in unified dashboards. Enable powerful drilldowns between all three pillars of observability - click on a metric spike to see traces, click on a trace to see logs, and navigate seamlessly across your entire system.
+
+### What You'll Learn
+
+**Key Concepts:**
+- **Grafana**: Open-source visualization platform
+- **Data Sources**: Connecting Prometheus, Tempo, and Loki
+- **Dashboards**: Organizing visualizations into meaningful views
+- **Panels**: Individual visualizations (graphs, tables, logs)
+- **Variables**: Dynamic dashboard filters
+- **Drilldowns**: Linking between metrics → traces → logs
+- **Trace Correlation**: Using TraceID to connect everything
+
+**Why Grafana?**
+- Unified view of metrics, traces, and logs
+- Powerful query builders
+- Beautiful visualizations
+- Correlation between all data sources
+- Alerting capabilities
+- Industry standard
+
+**Architecture:**
+```
+Prometheus → Grafana ← Tempo ← Loki
+     ↓          ↓         ↓       ↓
+  Metrics   Dashboards  Traces  Logs
+            Drilldowns ← TraceID → Correlation
+```
+
+---
+
+### Understanding the Components
+
+**1. What is Grafana?**
+
+**Grafana** is a visualization and analytics platform that:
+- Queries multiple data sources (Prometheus, Loki, Tempo)
+- Creates beautiful graphs and charts
+- Enables drill-downs and correlations
+- Provides alerting and notifications
+- Powers observability workflows
+
+**2. Data Sources in Grafana**
+
+| Data Source | Type | Queries | Use Case |
+|-------------|------|---------|----------|
+| **Prometheus** | Metrics | PromQL | Counters, gauges, histograms |
+| **Loki** | Logs | LogQL | Structured log search |
+| **Tempo** | Traces | TraceID | Distributed tracing |
+
+**3. The Three Pillars Connected**
+
+```
+Metrics (Prometheus) → "What is happening?"
+   ↓ (High error rate detected)
+Traces (Tempo) → "Why is it happening?"
+   ↓ (Found slow service in trace)
+Logs (Loki) → "What exactly failed?"
+```
+
+---
 
 ### Tasks
 
 #### Task 6.1: Add Grafana to Docker Compose
+
 **Updates**: `docker-compose.yml`
 
-**Additions:**
-- Grafana container (port 3000)
-- Volume for dashboards and datasources
+**Add Grafana Service:**
+```yaml
+grafana:
+  image: grafana/grafana:latest
+  container_name: observability-grafana
+  ports:
+    - "3000:3000"
+  environment:
+    - GF_AUTH_ANONYMOUS_ENABLED=true
+    - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
+    - GF_AUTH_DISABLE_LOGIN_FORM=true
+  volumes:
+    - ./configs/grafana/datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml
+    - grafana-data:/var/lib/grafana
+  depends_on:
+    - prometheus
+    - loki
+    - tempo
 
-**New File**: `grafana/datasources.yml`
+volumes:
+  grafana-data:
+```
+
+**Why These Settings:**
+- **Anonymous access**: No login needed (for learning)
+- **Admin role**: Full access to create dashboards
+- **Provisioning**: Auto-configure data sources on startup
+- **Persistent storage**: Dashboards saved in volume
+
+---
+
+#### Task 6.2: Configure Data Sources
+
+**New File**: `configs/grafana/datasources.yml`
+
 ```yaml
 apiVersion: 1
 
 datasources:
+  # Prometheus - Metrics
   - name: Prometheus
     type: prometheus
     access: proxy
     url: http://prometheus:9090
+    isDefault: true
+    jsonData:
+      timeInterval: "15s"
+    editable: true
     
+  # Tempo - Distributed Tracing
   - name: Tempo
     type: tempo
     access: proxy
     url: http://tempo:3200
+    jsonData:
+      tracesToLogs:
+        datasourceUid: loki
+        tags: ['trace_id']
+        mappedTags: [{ key: 'trace_id', value: 'trace_id' }]
+        mapTagNamesEnabled: true
+        spanStartTimeShift: '-1h'
+        spanEndTimeShift: '1h'
+      serviceMap:
+        datasourceUid: prometheus
+      nodeGraph:
+        enabled: true
+    editable: true
     
+  # Loki - Logs
   - name: Loki
     type: loki
     access: proxy
@@ -2685,95 +2796,805 @@ datasources:
     jsonData:
       derivedFields:
         - datasourceUid: tempo
-          matcherRegex: "trace_id=(\\w+)"
+          matcherRegex: "trace_id[\"=:]([0-9a-fA-F]+)"
           name: TraceID
           url: "$${__value.raw}"
+        - datasourceUid: tempo
+          matcherRegex: "\"trace_id\":\"([0-9a-fA-F]+)\""
+          name: TraceID
+          url: "$${__value.raw}"
+    editable: true
 ```
 
-#### Task 6.2: Create Metrics Dashboard
-**File**: `grafana/dashboards/metrics.json`
+**Configuration Breakdown:**
 
-**Panels:**
-1. **Order Metrics:**
-   - Total orders (Counter)
-   - Orders per minute (Rate)
-   - Order success rate
+| Setting | Purpose | Benefit |
+|---------|---------|---------|
+| **tracesToLogs** | Link traces → logs | Click trace to see logs |
+| **derivedFields** | Extract TraceID from logs | Click log to see trace |
+| **serviceMap** | Show service dependencies | Visual architecture |
+| **nodeGraph** | Visualize trace flow | Understand relationships |
 
-2. **Latency Metrics:**
-   - Request duration (p50, p95, p99)
-   - Heatmap of request latencies
+**⚠️ Important: Enable Tempo Metrics Generator**
 
-3. **Inventory Metrics:**
-   - Stock levels per product (Gauge)
-   - Inventory check rate
+For Service Graphs to work, update `configs/tempo.yml` and `docker-compose.yml`:
 
-4. **Payment Metrics:**
-   - Payment success rate
-   - Payment processing duration
+**Add to `tempo.yml`:**
+```yaml
+metrics_generator:
+  registry:
+    external_labels:
+      source: tempo
+  storage:
+    path: /var/tempo/generator/wal
+    remote_write:
+      - url: http://prometheus:9090/api/v1/write
+        send_exemplars: true
+  processor:
+    service_graphs:
+      dimensions:
+        - resource.service.name
+```
 
-5. **System Metrics:**
-   - Request rate per service
-   - Error rate
+**Update Prometheus in `docker-compose.yml`:**
+```yaml
+command:
+  - '--config.file=/etc/prometheus/prometheus.yml'
+  - '--storage.tsdb.path=/prometheus'
+  - '--enable-feature=remote-write-receiver'
+  - '--enable-feature=exemplar-storage'
+```
 
-**PromQL Queries:**
-- `rate(orders_total[5m])`
-- `histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[5m]))`
+**Why?** Without this, Grafana shows "empty ring" error when trying to display Service Graphs. The metrics generator analyzes traces and creates service dependency metrics automatically.
 
-#### Task 6.3: Create Tracing Dashboard
-**File**: `grafana/dashboards/traces.json`
+**Restart after changes:**
+```bash
+docker-compose restart tempo prometheus
+```
 
-**Features:**
-- Service dependency graph
-- Trace search panel
-- Span duration breakdown
-- Error traces filter
+---
 
-#### Task 6.4: Create Logs Dashboard
-**File**: `grafana/dashboards/logs.json`
+#### Task 6.3: Create Metrics Dashboard
 
-**Panels:**
-- Log volume over time
-- Logs by level (ERROR, WARN, INFO)
-- Recent error logs
-- Log search with filters
+**What We're Building:**
+A comprehensive metrics dashboard showing:
+- **Counters**: Total orders, requests, payments
+- **Gauges**: Current inventory levels
+- **Histograms**: Request latency percentiles
+- **Rates**: Orders per second, error rates
 
-**LogQL Queries:**
-- `{container="api"} |= "error"`
-- `rate({container=~"api|inventory|payment"}[5m])`
+**Dashboard Structure:**
 
-#### Task 6.5: Setup Dashboard Drilldowns
-**Configuration:**
-- Click on metric → See related traces
-- Click on trace → See related logs
-- Click on log entry → See trace details
-- All linked via TraceID
+```
+┌─────────────────────────────────────────────────────────┐
+│  Orders Dashboard                           [Time Range] │
+├─────────────────────────────────────────────────────────┤
+│                                                           │
+│  📊 Orders Total    📈 Orders/sec    ✅ Success Rate     │
+│     (Counter)         (Rate)           (%)               │
+│                                                           │
+├─────────────────────────────────────────────────────────┤
+│                                                           │
+│  📉 Request Latency (Histogram)                          │
+│     p50, p95, p99 percentiles                            │
+│                                                           │
+├─────────────────────────────────────────────────────────┤
+│                                                           │
+│  📦 Inventory Levels (Gauge)                             │
+│     Current stock per product                            │
+│                                                           │
+└─────────────────────────────────────────────────────────┘
+```
 
-**Example Links:**
-- Metrics panel → Tempo query with time range
-- Tempo trace view → Loki logs filtered by trace_id
-- Loki logs → Tempo trace view
+**Panel Examples:**
 
-#### Task 6.6: Create Alerting Rules
-**File**: `grafana/alerts.yml`
+**1. Counter Panel - Total Orders:**
+```
+Panel Type: Stat
+Query: sum(orders_total)
+Title: "Total Orders"
+Description: "Cumulative count of all orders since startup"
+```
 
-**Alert Examples:**
-- High error rate (>5%)
-- Payment success rate below 80%
-- Request latency p95 > 500ms
-- Low inventory for any product
+**2. Rate Panel - Orders per Second:**
+```
+Panel Type: Time series
+Query: rate(orders_total[5m])
+Title: "Orders/sec (5min avg)"
+Description: "How many NEW orders per second"
+Legend: {{status}}
+```
 
-#### Task 6.7: Test Complete Observability
-**Actions:**
-1. Access Grafana at http://localhost:3000
-2. View all dashboards
-3. Generate load (create orders)
-4. Click through drilldowns:
-   - Metrics → Traces → Logs
-5. Search for specific trace
-6. Filter logs by trace ID
-7. Trigger alerts
+**3. Increase Panel - New Orders in Time Window:**
+```
+Panel Type: Stat
+Query: increase(orders_total{status="completed"}[5m])
+Title: "New Orders (Last 5m)"
+Description: "Count of new completed orders in last 5 minutes"
+```
 
-**Deliverable:** Full observability stack with dashboards and drilldowns
+**4. Gauge Panel - Inventory Stock:**
+```
+Panel Type: Bar gauge
+Query: inventory_stock_level
+Title: "Current Stock Levels"
+Legend: {{product}}
+Orientation: Horizontal
+```
+
+**5. Histogram Panel - Request Latency:**
+```
+Panel Type: Time series
+Queries:
+  - histogram_quantile(0.50, rate(http_request_duration_seconds_bucket[5m]))
+  - histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[5m]))
+  - histogram_quantile(0.99, rate(http_request_duration_seconds_bucket[5m]))
+Title: "Request Latency Percentiles"
+Legend: p50, p95, p99
+```
+
+**6. Success Rate Panel:**
+```
+Panel Type: Gauge
+Query: 
+  sum(rate(orders_total{status="completed"}[5m])) 
+  / 
+  sum(rate(orders_total[5m])) * 100
+Title: "Order Success Rate"
+Unit: Percent (0-100)
+Thresholds: Red <80%, Yellow 80-95%, Green >95%
+```
+
+**Complete PromQL Query Examples:**
+
+```promql
+# Counter Queries
+# ═══════════════
+
+# Total orders (cumulative)
+orders_total
+
+# Orders by status
+orders_total{status="completed"}
+orders_total{status="failed"}
+
+# Total payments by status
+payments_total{status="success"}
+payments_total{status="declined"}
+
+
+# Rate Queries (for Counters)
+# ════════════════════════════
+
+# Orders per second (5min average)
+rate(orders_total[5m])
+
+# New orders in last 5 minutes
+increase(orders_total[5m])
+
+# Error rate
+rate(orders_total{status="failed"}[5m])
+
+# Requests per second by endpoint
+sum(rate(http_requests_total[5m])) by (endpoint)
+
+
+# Gauge Queries
+# ═════════════
+
+# Current stock levels
+inventory_stock_level
+
+# Stock for specific product
+inventory_stock_level{product="laptop"}
+
+# Products with low stock (<5)
+inventory_stock_level < 5
+
+
+# Histogram Queries
+# ═════════════════
+
+# Average request duration
+rate(http_request_duration_seconds_sum[5m]) 
+/ 
+rate(http_request_duration_seconds_count[5m])
+
+# 50th percentile (median)
+histogram_quantile(0.50, rate(http_request_duration_seconds_bucket[5m]))
+
+# 95th percentile
+histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[5m]))
+
+# 99th percentile (slowest 1%)
+histogram_quantile(0.99, rate(http_request_duration_seconds_bucket[5m]))
+
+
+# Advanced Queries
+# ════════════════
+
+# Success rate percentage
+sum(rate(orders_total{status="completed"}[5m])) 
+/ 
+sum(rate(orders_total[5m])) * 100
+
+# Error percentage
+sum(rate(http_requests_total{status_code=~"5.."}[5m])) 
+/ 
+sum(rate(http_requests_total[5m])) * 100
+
+# Total revenue (order amounts)
+sum(rate(order_amount_dollars_sum[5m]))
+
+# Average order value
+rate(order_amount_dollars_sum[5m]) 
+/ 
+rate(order_amount_dollars_count[5m])
+
+# Requests by service
+sum(rate(http_requests_total[5m])) by (service)
+```
+
+---
+
+#### Task 6.4: Create Traces Dashboard (Explore View)
+
+**What We're Building:**
+A trace exploration interface to:
+- Search for traces
+- View trace details
+- See service dependencies
+- Analyze span durations
+- Find slow requests
+
+**Tempo Query Patterns:**
+
+**1. Search All Traces:**
+- Open Grafana → Explore → Select "Tempo"
+- Query: Leave empty for recent traces
+- Time range: Last 15 minutes
+
+**2. Search by Service:**
+```
+service.name="api-service"
+```
+
+**3. Search by Duration (slow traces):**
+```
+duration > 100ms
+```
+
+**4. Search by Status (errors):**
+```
+status=error
+```
+
+**5. Search by TraceID (specific trace):**
+```
+<paste-trace-id-here>
+```
+
+**Trace View Features:**
+
+```
+┌─────────────────────────────────────────────────────┐
+│  Trace: be595e5831cf9f3542ce0c893a31c3d7           │
+│  Duration: 250ms                                     │
+├─────────────────────────────────────────────────────┤
+│                                                      │
+│  api-service     POST /orders           [200ms]     │
+│    ├─ validate_order                    [10ms]      │
+│    ├─ inventory-service /check          [50ms]      │
+│    │   └─ check_stock                   [45ms]      │
+│    ├─ payment-service /process          [80ms]      │
+│    │   └─ process_transaction           [75ms]      │
+│    └─ save_order_to_db                  [30ms]      │
+│                                                      │
+│  [View Logs] [Service Map] [Node Graph]             │
+└─────────────────────────────────────────────────────┘
+```
+
+**Service Map:**
+- Visual diagram of how services call each other
+- Shows request rates between services
+- Highlights slow or failing connections
+
+---
+
+#### Task 6.5: Create Logs Dashboard (Explore View)
+
+**What We're Building:**
+A log exploration interface to:
+- Search structured logs
+- Filter by service, level, trace
+- View log volume over time
+- Find error logs
+
+**LogQL Query Patterns:**
+
+**1. All Logs from a Service:**
+```logql
+{service="api-service"}
+```
+
+**2. Error Logs Only:**
+```logql
+{level="error"}
+```
+
+**3. Logs for Specific Trace:**
+```logql
+{trace_id="be595e5831cf9f3542ce0c893a31c3d7"}
+```
+
+**4. Logs Containing Text:**
+```logql
+{service="payment-service"} |= "declined"
+```
+
+**5. JSON Field Extraction:**
+```logql
+{service="api-service"} 
+| json 
+| order_id="97afcf25-83f3-4a80-913b-16f2310dab0c"
+```
+
+**6. Log Volume Over Time:**
+```logql
+sum(rate({service=~".*"}[5m])) by (service)
+```
+
+**7. Error Count by Service:**
+```logql
+sum(count_over_time({level="error"}[5m])) by (service)
+```
+
+**Logs Panel Layout:**
+
+```
+┌─────────────────────────────────────────────────────┐
+│  🔍 Query: {service="api-service"}                  │
+├─────────────────────────────────────────────────────┤
+│  📊 Log Volume (last 15m)                           │
+│     [Graph showing logs per minute]                 │
+├─────────────────────────────────────────────────────┤
+│  📝 Log Lines:                                      │
+│                                                      │
+│  ⏱️ 10:23:42  ℹ️ Order created                       │
+│     service: api-service                            │
+│     trace_id: be595e...                             │
+│     order_id: 97afcf...                             │
+│     [View Trace]                                    │
+│                                                      │
+│  ⏱️ 10:23:42  ✅ Payment approved                    │
+│     service: payment-service                        │
+│     trace_id: be595e...                             │
+│     [View Trace]                                    │
+│                                                      │
+└─────────────────────────────────────────────────────┘
+```
+
+---
+
+#### Task 6.6: Enable Complete Observability Drilldowns
+
+**The Power of Correlation:**
+
+Grafana connects all three pillars via **TraceID**!
+
+**Flow 1: Metrics → Traces → Logs**
+
+```
+1. See spike in Prometheus metric
+   orders_total{status="failed"} increased!
+   
+2. Click metric → Filter by time
+   → Open Tempo with that time range
+   
+3. Search traces with status=error
+   → Find failing traces
+   
+4. Click on trace → See span details
+   → Identify slow service
+   
+5. Click "Logs for this trace"
+   → Loki opens with trace_id filter
+   
+6. See exact error message in logs!
+```
+
+**Flow 2: Logs → Traces**
+
+```
+1. See error log in Loki
+   {level="error"} search
+   
+2. Notice trace_id field in log
+   trace_id: "be595e..."
+   
+3. Click derived field link
+   → Opens Tempo with that TraceID
+   
+4. See full request flow
+   → Understand what happened before error
+```
+
+**Flow 3: Traces → Logs**
+
+```
+1. Viewing trace in Tempo
+   
+2. Click "Logs for this span"
+   → Loki opens with trace_id filter
+   
+3. See logs from all services
+   for that specific request
+```
+
+**Configuration for Drilldowns:**
+
+**Already configured in datasources.yml:**
+```yaml
+# Tempo → Loki (traces to logs)
+tracesToLogs:
+  datasourceUid: loki
+  tags: ['trace_id']
+
+# Loki → Tempo (logs to traces)
+derivedFields:
+  - datasourceUid: tempo
+    matcherRegex: "trace_id\":\"([0-9a-fA-F]+)"
+    name: TraceID
+```
+
+---
+
+#### Task 6.7: Grafana Walkthrough Guide
+
+**Step-by-Step: Your First Observability Session**
+
+**Setup:**
+```bash
+# Ensure all services are running
+docker-compose ps
+
+# Create some test orders
+for i in {1..20}; do
+  curl -X POST http://localhost:8080/orders \
+    -H "Content-Type: application/json" \
+    -d '{"product":"laptop","quantity":1,"amount":999.99}'
+  sleep 1
+done
+```
+
+**Part 1: Exploring Metrics**
+
+1. **Access Grafana:**
+   - Open: http://localhost:3000
+   - Should see Grafana home (no login needed)
+
+2. **Go to Explore:**
+   - Click "Explore" (compass icon) in left sidebar
+   - Select "Prometheus" as data source
+
+3. **Query Total Orders:**
+   ```promql
+   orders_total
+   ```
+   - See cumulative orders by status
+   - Notice it only goes up!
+
+4. **Query Orders Per Second:**
+   ```promql
+   rate(orders_total[5m])
+   ```
+   - See rate of new orders
+   - This shows "requests per second"
+   - Use for understanding current load
+
+5. **Query New Orders in Window:**
+   ```promql
+   increase(orders_total{status="completed"}[1m])
+   ```
+   - See how many NEW orders in last minute
+   - Changes with time (not cumulative)
+   - Better for "what just happened?"
+
+6. **Query Latency Percentiles:**
+   ```promql
+   histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[5m]))
+   ```
+   - See 95th percentile latency
+   - "95% of requests are faster than this"
+
+7. **Query Inventory Levels:**
+   ```promql
+   inventory_stock_level
+   ```
+   - See current stock (gauge)
+   - Goes up and down
+
+**Part 2: Exploring Traces**
+
+1. **Switch to Tempo:**
+   - In Explore, select "Tempo" as data source
+
+2. **View Recent Traces:**
+   - Leave query empty
+   - Set time range: Last 15 minutes
+   - Click "Run query"
+   - See list of recent traces
+
+3. **Open a Trace:**
+   - Click on any trace
+   - See timeline of spans
+   - Notice hierarchy (parent → child)
+
+4. **Analyze Span Details:**
+   - Click on individual spans
+   - See attributes (order_id, product, etc.)
+   - See events (payment_declined, etc.)
+   - Check duration
+
+5. **View Service Map:**
+   - Click "Service Graph" tab
+   - See visual connections
+   - api → inventory, api → payment
+
+6. **Jump to Logs:**
+   - Click "Logs for this trace" button
+   - Grafana switches to Loki
+   - Shows logs for that trace_id
+   - See logs from all services!
+
+**Part 3: Exploring Logs**
+
+1. **Switch to Loki:**
+   - In Explore, select "Loki" as data source
+
+2. **Query All API Logs:**
+   ```logql
+   {service="api-service"}
+   ```
+   - See stream of JSON logs
+   - Expand entries to see fields
+
+3. **Filter by Level:**
+   ```logql
+   {level="error"}
+   ```
+   - See only error logs
+   - Across all services
+
+4. **Search for Text:**
+   ```logql
+   {service="payment-service"} |= "declined"
+   ```
+   - Find specific log messages
+
+5. **Extract JSON Fields:**
+   ```logql
+   {service="api-service"} | json | order_id != ""
+   ```
+   - Parse JSON
+   - Filter by fields
+
+6. **View Log Volume:**
+   - Switch to "Logs volume" visualization
+   - See histogram of log rates
+   - Useful for finding outages
+
+7. **Click on TraceID:**
+   - In log details, find trace_id field
+   - Click derived field link
+   - Jumps to Tempo with that trace!
+
+**Part 4: Correlation Workflow**
+
+**Scenario: Debugging High Error Rate**
+
+1. **Metrics - Notice Problem:**
+   - Prometheus query: `rate(orders_total{status="failed"}[5m])`
+   - See spike at 10:30 AM
+
+2. **Traces - Find Cause:**
+   - Switch to Tempo
+   - Set time range: 10:25-10:35 AM
+   - Query: `status=error`
+   - Find traces with errors
+   - Open trace → See payment service is slow
+
+3. **Logs - Get Details:**
+   - Click "Logs for this trace"
+   - See error message: "Payment gateway timeout"
+   - Now you know the root cause!
+
+4. **Fix and Verify:**
+   - Fix the payment service
+   - Create test order
+   - Check metrics: error rate drops
+   - Check traces: latency improved
+   - Check logs: no more errors
+
+---
+
+#### Task 6.8: Create Custom Dashboards
+
+**Create Your First Dashboard:**
+
+1. **New Dashboard:**
+   - Click "+" → Dashboard
+   - Click "Add visualization"
+
+2. **Add Orders Panel:**
+   - Select Prometheus
+   - Query: `rate(orders_total[5m])`
+   - Panel type: Time series
+   - Title: "Orders per Second"
+   - Legend: {{status}}
+   - Save
+
+3. **Add Latency Panel:**
+   - Add new panel
+   - Query: `histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[5m]))`
+   - Title: "P95 Latency"
+   - Unit: seconds (s)
+   - Save
+
+4. **Add Inventory Panel:**
+   - Add new panel
+   - Query: `inventory_stock_level`
+   - Panel type: Bar gauge
+   - Title: "Stock Levels"
+   - Orientation: Horizontal
+   - Save dashboard
+
+**Dashboard Variables:**
+
+Add dynamic filters:
+
+1. **Add Variable:**
+   - Dashboard settings → Variables → New
+   - Name: `service`
+   - Type: Query
+   - Data source: Prometheus
+   - Query: `label_values(http_requests_total, service)`
+   - Save
+
+2. **Use Variable in Queries:**
+   ```promql
+   rate(http_requests_total{service="$service"}[5m])
+   ```
+   - Now you have a dropdown to filter by service!
+
+---
+
+#### Task 6.9: Test Complete Observability Stack
+
+**Comprehensive Test Scenario:**
+
+```bash
+# 1. Generate mixed traffic
+for i in {1..50}; do
+  curl -X POST http://localhost:8080/orders \
+    -H "Content-Type: application/json" \
+    -d '{"product":"laptop","quantity":1,"amount":999.99}'
+  sleep 0.5
+done
+```
+
+**In Grafana:**
+
+**Test 1: Metrics**
+- Query orders_total → See counter increase
+- Query rate(orders_total[1m]) → See rate
+- Query increase(orders_total[1m]) → See new orders
+
+**Test 2: Traces**
+- Switch to Tempo
+- See 50 traces
+- Open slowest trace
+- Analyze spans
+
+**Test 3: Logs**
+- Switch to Loki
+- Query {service="api-service"}
+- See 50 "Order created" logs
+- Each with unique trace_id
+
+**Test 4: Correlation**
+- In logs, copy a trace_id
+- Click derived field → Jumps to trace
+- In trace, click "Logs" → Back to logs
+- In trace, see order_id
+- In logs, search for that order_id
+- Full story!
+
+---
+
+### Deliverable
+
+By end of Phase 6, you'll have:
+- ✅ Grafana running with all data sources
+- ✅ Prometheus, Loki, Tempo all connected
+- ✅ Ability to query metrics, traces, logs
+- ✅ Drilldowns working (metrics ↔ traces ↔ logs)
+- ✅ Custom dashboards for your services
+- ✅ Complete observability workflow
+- ✅ Power to debug any issue!
+
+**What You Can Do Now:**
+```
+See high error rate in metrics
+    ↓
+Find failing traces
+    ↓
+View error logs
+    ↓
+Understand root cause
+    ↓
+Fix and verify!
+```
+
+**Next Phase:** Apply to your workflow engine with confidence!
+
+---
+
+### Quick Reference - Phase 6 Concepts
+
+| Concept | What It Is | Example |
+|---------|-----------|---------|
+| **Grafana** | Visualization platform | Dashboard with graphs |
+| **Data Source** | Where data comes from | Prometheus, Loki, Tempo |
+| **Dashboard** | Collection of panels | Orders dashboard |
+| **Panel** | Single visualization | Graph, table, gauge |
+| **PromQL** | Prometheus query language | `rate(orders_total[5m])` |
+| **LogQL** | Loki query language | `{service="api"}` |
+| **TraceID** | Unique trace identifier | Links metrics/logs/traces |
+| **Drilldown** | Jump between views | Click metric → see trace |
+| **Derived Field** | Extracted clickable link | TraceID in logs |
+| **Service Map** | Visual service dependencies | Diagram of API → services |
+
+---
+
+### Architecture Diagram - Complete Stack
+
+```
+┌──────────────────────────────────────────────────────────┐
+│                Your Services (Docker)                     │
+│   API :8080  │  Inventory :8081  │  Payment :8082        │
+│      ↓              ↓                    ↓                │
+│   Metrics        Metrics              Metrics             │
+│   Traces         Traces               Traces              │
+│   Logs           Logs                 Logs                │
+└──────┬──────────────┬────────────────────┬───────────────┘
+       │              │                    │
+       ↓              ↓                    ↓
+┌─────────────┐  ┌─────────────┐  ┌─────────────┐
+│ Prometheus  │  │    Tempo    │  │    Loki     │
+│   :9090     │  │   :3200     │  │   :3100     │
+│  (Metrics)  │  │  (Traces)   │  │   (Logs)    │
+└──────┬──────┘  └──────┬──────┘  └──────┬──────┘
+       │                │                │
+       └────────────────┼────────────────┘
+                        ↓
+                ┌───────────────┐
+                │   Grafana     │ :3000
+                │               │
+                │  Dashboards   │
+                │  Explore      │
+                │  Drilldowns   │
+                └───────────────┘
+                        ↑
+                   You (Browser)
+                   
+Click Flow:
+  Metric Graph → Filter Time → Tempo Traces
+  Trace View → "Logs" Button → Loki Logs  
+  Log Entry → TraceID Link → Tempo Trace
+```
+
+---
 
 ---
 
