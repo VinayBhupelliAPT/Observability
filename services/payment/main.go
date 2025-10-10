@@ -13,7 +13,6 @@ import (
 	"observability/services/shared/telemetry"
 
 	"github.com/google/uuid"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -73,12 +72,9 @@ func main() {
 		"GET /health",
 	))
 
-	// Prometheus metrics endpoint
-	http.Handle("/metrics", promhttp.Handler())
-
 	logging.Logger.Info("Payment Service ready",
 		zap.String("address", ":8082"),
-		zap.String("metrics_endpoint", "/metrics"),
+		zap.String("metrics", "OTLP push via OTel Collector"),
 	)
 
 	if err := http.ListenAndServe(":8082", nil); err != nil {
@@ -112,9 +108,9 @@ func initMetrics() {
 	}
 
 	requestDuration, err = meter.Float64Histogram(
-		"http_request_duration_seconds",
-		metric.WithDescription("HTTP request duration in seconds"),
-		metric.WithUnit("s"),
+		"http_request_duration_milliseconds",
+		metric.WithDescription("HTTP request duration in milliseconds"),
+		metric.WithUnit("ms"),
 	)
 	if err != nil {
 		log.Printf("Failed to create request duration histogram: %v", err)
@@ -127,7 +123,7 @@ func handleProcessPayment(w http.ResponseWriter, r *http.Request) {
 	// Task 3.5: Measure request duration
 	start := time.Now()
 	defer func() {
-		duration := time.Since(start).Seconds()
+		duration := time.Since(start).Seconds() * 1000 // Convert to milliseconds
 		requestDuration.Record(r.Context(), duration,
 			metric.WithAttributes(
 				attribute.String("method", r.Method),

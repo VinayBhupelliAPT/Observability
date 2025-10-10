@@ -15,7 +15,6 @@ import (
 	"observability/services/shared/telemetry"
 
 	"github.com/google/uuid"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -110,13 +109,9 @@ func main() {
 		"GET /health",
 	))
 
-	// Prometheus metrics endpoint
-	// This exposes metrics in Prometheus format for scraping
-	http.Handle("/metrics", promhttp.Handler())
-
 	logging.Logger.Info("API Service ready",
 		zap.String("address", ":8080"),
-		zap.String("metrics_endpoint", "/metrics"),
+		zap.String("metrics", "OTLP push via OTel Collector"),
 	)
 
 	if err := http.ListenAndServe(":8080", nil); err != nil {
@@ -150,9 +145,9 @@ func initMetrics() {
 
 	// Task 3.5: Histogram Metrics
 	requestDuration, err = meter.Float64Histogram(
-		"http_request_duration_seconds",
-		metric.WithDescription("HTTP request duration in seconds"),
-		metric.WithUnit("s"),
+		"http_request_duration_milliseconds",
+		metric.WithDescription("HTTP request duration in milliseconds"),
+		metric.WithUnit("ms"),
 	)
 	if err != nil {
 		log.Printf("Failed to create request duration histogram: %v", err)
@@ -183,7 +178,7 @@ func handleOrders(w http.ResponseWriter, r *http.Request) {
 	// Task 3.5: Measure request duration
 	start := time.Now()
 	defer func() {
-		duration := time.Since(start).Seconds()
+		duration := time.Since(start).Seconds() * 1000 // Convert to milliseconds
 		requestDuration.Record(r.Context(), duration,
 			metric.WithAttributes(
 				attribute.String("method", r.Method),
@@ -192,13 +187,7 @@ func handleOrders(w http.ResponseWriter, r *http.Request) {
 		)
 	}()
 
-	// Task 3.3: Count HTTP requests
-	httpRequestCounter.Add(r.Context(), 1,
-		metric.WithAttributes(
-			attribute.String("method", r.Method),
-			attribute.String("endpoint", "/orders"),
-		),
-	)
+	// Note: http_requests_total will be recorded inside handlers to use span context
 
 	switch r.Method {
 	case http.MethodPost:
@@ -218,6 +207,14 @@ func createOrder(w http.ResponseWriter, r *http.Request) {
 	// Create root span for this operation
 	ctx, span := tracer.Start(r.Context(), "create_order")
 	defer span.End()
+
+	// Count HTTP request with business-span context for exemplars
+	httpRequestCounter.Add(ctx, 1,
+		metric.WithAttributes(
+			attribute.String("method", r.Method),
+			attribute.String("endpoint", "/orders"),
+		),
+	)
 
 	// Note: HTTP span is created automatically by otelhttp.NewHandler() above
 	// We only create manual spans for business logic here
@@ -392,6 +389,13 @@ func createOrder(w http.ResponseWriter, r *http.Request) {
 }
 
 func listOrders(w http.ResponseWriter, r *http.Request) {
+	// Count HTTP request (uses HTTP server span context)
+	httpRequestCounter.Add(r.Context(), 1,
+		metric.WithAttributes(
+			attribute.String("method", r.Method),
+			attribute.String("endpoint", "/orders"),
+		),
+	)
 	rows, err := shared.DB.Query(`
 		SELECT id, product, quantity, amount, status, created_at 
 		FROM orders 

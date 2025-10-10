@@ -43,7 +43,8 @@ services:
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
-      - '--enable-feature=remote-write-receiver'
+      - '--storage.tsdb.retention.time=15d'  # Keep metrics for 15 days
+      - '--web.enable-remote-write-receiver'
       - '--enable-feature=exemplar-storage'
 
   # Tempo - Distributed tracing backend
@@ -105,6 +106,7 @@ services:
       - "8080:8080"
     environment:
       - OTEL_EXPORTER_OTLP_ENDPOINT=otel-collector:4317
+      - OTEL_METRICS_EXEMPLAR_FILTER=with_sampled_trace
       - DB_HOST=postgres
       - DB_PORT=5432
       - DB_USER=admin
@@ -132,6 +134,7 @@ services:
       - "8081:8081"
     environment:
       - OTEL_EXPORTER_OTLP_ENDPOINT=otel-collector:4317
+      - OTEL_METRICS_EXEMPLAR_FILTER=with_sampled_trace
     depends_on:
       - otel-collector
 
@@ -145,6 +148,7 @@ services:
       - "8082:8082"
     environment:
       - OTEL_EXPORTER_OTLP_ENDPOINT=otel-collector:4317
+      - OTEL_METRICS_EXEMPLAR_FILTER=with_sampled_trace
     depends_on:
       - otel-collector
 

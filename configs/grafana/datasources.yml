@@ -3,46 +3,58 @@ apiVersion: 1
 datasources:
   # Prometheus - Metrics
   - name: Prometheus
+    uid: prometheus
     type: prometheus
     access: proxy
     url: http://prometheus:9090
     isDefault: true
     jsonData:
-      timeInterval: "15s"
+      timeInterval: "10s"
+      exemplarTraceIdDestinations:
+        - datasourceUid: tempo
+          name: trace_id
     editable: true
 
   # Tempo - Distributed Tracing
   - name: Tempo
+    uid: tempo
     type: tempo
     access: proxy
     url: http://tempo:3200
     jsonData:
       tracesToLogs:
         datasourceUid: loki
-        tags: ["trace_id"]
-        mappedTags: [{ key: "trace_id", value: "trace_id" }]
+        tags: ["trace_id", "traceId"]
+        mappedTags:
+          - key: "trace_id"
+            value: "trace_id"
         mapTagNamesEnabled: true
         spanStartTimeShift: "-1h"
         spanEndTimeShift: "1h"
+        filterByTraceID: true
+        filterBySpanID: false
+      tracesToMetrics:
+        datasourceUid: prometheus
       serviceMap:
         datasourceUid: prometheus
       nodeGraph:
         enabled: true
+      lokiSearch:
+        datasourceUid: loki
     editable: true
 
   # Loki - Logs
   - name: Loki
+    uid: loki
     type: loki
     access: proxy
     url: http://loki:3100
     jsonData:
+      maxLines: 1000
       derivedFields:
         - datasourceUid: tempo
-          matcherRegex: 'trace_id["=:]([0-9a-fA-F]+)'
+          matcherRegex: '"trace_id":"([0-9a-fA-F]{32})"'
           name: TraceID
           url: "$${__value.raw}"
-        - datasourceUid: tempo
-          matcherRegex: '"trace_id":"([0-9a-fA-F]+)"'
-          name: TraceID
-          url: "$${__value.raw}"
+          urlDisplayLabel: "View Trace"
     editable: true

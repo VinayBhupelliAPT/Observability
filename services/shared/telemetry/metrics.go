@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
+	"time"
 
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/exporters/prometheus"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.21.0"
@@ -15,39 +17,26 @@ import (
 // MeterProvider holds the global meter provider
 var MeterProvider *metric.MeterProvider
 
-// InitMetrics initializes OpenTelemetry metrics with Prometheus exporter
+// InitMetrics initializes OpenTelemetry metrics with OTLP exporter
 // This sets up the MeterProvider which creates Meters for collecting metrics
-// By default, includes Go runtime metrics (go_gc_*, go_goroutines, etc.)
+// Metrics are sent to OTel Collector, which forwards to Prometheus with exemplar support
 func InitMetrics(serviceName, serviceVersion string) error {
-	return InitMetricsWithConfig(serviceName, serviceVersion, true)
-}
-
-// InitMetricsWithConfig initializes metrics with option to disable Go runtime metrics
-// Set disableGoMetrics=true for cleaner output during learning (only your custom metrics)
-// Set disableGoMetrics=false for production (includes GC, memory, goroutine metrics)
-func InitMetricsWithConfig(serviceName, serviceVersion string, disableGoMetrics bool) error {
 	ctx := context.Background()
 
-	// Step 1: Create Prometheus exporter
-	// Unlike tracing (which pushes to stdout/OTLP), Prometheus PULLS from /metrics endpoint
-	// The exporter creates an HTTP handler that Prometheus will scrape
-	var exporter metric.Reader
-	var err error
-
-	if disableGoMetrics {
-		// Disable Go runtime metrics (cleaner for learning)
-		exporter, err = prometheus.New(
-			prometheus.WithoutUnits(),      // Simplify output
-			prometheus.WithoutScopeInfo(),  // Remove scope metadata
-			prometheus.WithoutTargetInfo(), // Remove target metadata
-		)
-	} else {
-		// Include Go runtime metrics (default, good for production)
-		exporter, err = prometheus.New()
+	// Step 1: Create OTLP metric exporter (sends to Collector via gRPC)
+	// Use environment variable or default to localhost
+	endpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+	if endpoint == "" {
+		endpoint = "localhost:4317" // Default for running on host
 	}
 
+	exporter, err := otlpmetricgrpc.New(
+		ctx,
+		otlpmetricgrpc.WithEndpoint(endpoint),
+		otlpmetricgrpc.WithInsecure(),
+	)
 	if err != nil {
-		return fmt.Errorf("failed to create prometheus exporter: %w", err)
+		return fmt.Errorf("failed to create OTLP metric exporter: %w", err)
 	}
 
 	// Step 2: Create resource with service information
@@ -69,9 +58,11 @@ func InitMetricsWithConfig(serviceName, serviceVersion string, disableGoMetrics 
 	// MeterProvider is the factory for creating Meters
 	// Meters create metrics (counters, gauges, histograms)
 	MeterProvider = metric.NewMeterProvider(
-		// WithReader: Prometheus exporter acts as a "reader"
-		// It reads metrics when Prometheus scrapes the /metrics endpoint
-		metric.WithReader(exporter),
+		// WithReader: PeriodicReader pushes metrics to OTel Collector
+		// Interval of 10 seconds (adjust as needed)
+		metric.WithReader(metric.NewPeriodicReader(exporter,
+			metric.WithInterval(10*time.Second),
+		)),
 
 		// WithResource: Adds service metadata to all metrics
 		metric.WithResource(res),
@@ -82,12 +73,7 @@ func InitMetricsWithConfig(serviceName, serviceVersion string, disableGoMetrics 
 	otel.SetMeterProvider(MeterProvider)
 
 	log.Printf("✅ Metrics initialized for service: %s (version: %s)", serviceName, serviceVersion)
-	log.Println("📊 Metrics will be exposed on /metrics endpoint for Prometheus to scrape")
-	if disableGoMetrics {
-		log.Println("🔇 Go runtime metrics disabled (custom metrics only)")
-	} else {
-		log.Println("📈 Go runtime metrics enabled (includes go_gc_*, go_goroutines, etc.)")
-	}
+	log.Printf("📊 Metrics will be sent to OpenTelemetry Collector (%s) with exemplar support", endpoint)
 
 	return nil
 }

@@ -1,33 +1,18 @@
 # Prometheus Configuration
+# Metrics are pushed via OTel Collector using remote write protocol
+# This enables exemplar support for linking metrics to traces
+
+# This timing not used since metrics are pushed via OTel Collector
 global:
-  scrape_interval: 15s # How often to scrape targets
-  evaluation_interval: 15s # How often to evaluate rules
+  scrape_interval: 5s # How often to scrape targets
+  evaluation_interval: 5s # How often to evaluate rules
 
-# Scrape configurations
+# Note: Services send metrics via OTLP to OTel Collector
+# OTel Collector forwards to Prometheus via remote write with exemplars
+# No scrape configs needed for application metrics
+
 scrape_configs:
-  # API Service (containerized)
-  - job_name: "api-service"
+  # Self-monitoring: scrape Prometheus itself
+  - job_name: "prometheus"
     static_configs:
-      - targets: ["api-service:8080"]
-        labels:
-          service: "api"
-          environment: "dev"
-    metrics_path: "/metrics"
-
-  # Inventory Service (containerized)
-  - job_name: "inventory-service"
-    static_configs:
-      - targets: ["inventory-service:8081"]
-        labels:
-          service: "inventory"
-          environment: "dev"
-    metrics_path: "/metrics"
-
-  # Payment Service (containerized)
-  - job_name: "payment-service"
-    static_configs:
-      - targets: ["payment-service:8082"]
-        labels:
-          service: "payment"
-          environment: "dev"
-    metrics_path: "/metrics"
+      - targets: ["localhost:9090"]

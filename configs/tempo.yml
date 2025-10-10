@@ -38,7 +38,7 @@ metrics_generator:
 
 compactor:
   compaction:
-    block_retention: 1h
+    block_retention: 168h # Keep traces for 7 days (matches Loki retention)
 
 storage:
   trace:

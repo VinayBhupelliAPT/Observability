@@ -849,6 +849,31 @@ histogram, _ := meter.Float64Histogram(
 )
 ```
 
+**✅ IMPROVEMENT: Use Milliseconds for Better Granularity**
+
+**Problem**: When measuring request duration in seconds, most web requests (under 5 seconds) end up in the same bucket, losing detail.
+
+**Solution**: Use milliseconds instead for better granularity:
+
+```go
+// Better approach - milliseconds
+requestDuration, _ := meter.Float64Histogram(
+    "http_request_duration_milliseconds",  // Changed name
+    metric.WithDescription("HTTP request duration in milliseconds"),
+    metric.WithUnit("ms"),                 // Changed unit
+)
+
+// Record in milliseconds
+duration := time.Since(start).Seconds() * 1000  // Convert to ms
+requestDuration.Record(ctx, duration, ...)
+```
+
+**Benefits**:
+- Better granularity: 5ms, 10ms, 50ms, 100ms, 500ms buckets
+- Easier to spot performance issues
+- Standard practice for web request monitoring
+- Buckets go up to 10,000ms (10 seconds) so covers longer requests too
+
 **What You'll See in Prometheus:**
 ```promql
 # Average request duration
@@ -866,7 +891,481 @@ http_request_duration_seconds_bucket{le="1.0"}
 
 ---
 
-#### Task 3.6: Add Prometheus to Docker Compose
+#### Task 3.6: Understanding Exemplars & Metric-Trace Correlation ⚠️ ARCHITECTURE CHANGE
+
+> **📝 Note**: This section documents an important architecture change made to enable exemplars. The initial plan used Prometheus scraping, but we switched to OTLP push → OTel Collector → Prometheus remote write to properly support metric-trace correlation.
+
+**What are Exemplars?**
+
+Exemplars are **example data points** attached to metric measurements that link metrics to traces. They answer: "Which specific trace caused this metric value?"
+
+**Why Exemplars Matter:**
+
+```
+Without Exemplars:
+📊 Metric spike: "Error rate = 25%" 
+❓ Question: "Which requests failed?"
+🤷 No way to drill down
+
+With Exemplars:
+📊 Metric spike: "Error rate = 25%"
+👆 Click exemplar dot on graph
+🔍 Jump to trace: "Order abc-123 failed in payment service"
+✅ Root cause found in seconds!
+```
+
+**Exemplar Support by Metric Type:**
+
+| Metric Type | Exemplar Support | Why |
+|-------------|------------------|-----|
+| **Counter** | ✅ Yes | Links increment to trace |
+| **Histogram** | ✅ Yes | Links bucket entry to trace |
+| **Gauge** | ❌ No | No single operation to link |
+| **Observable Gauge** | ❌ No | Async, no context |
+
+**How Exemplars Work - The Full Flow:**
+
+```
+1. HTTP Request arrives
+   ↓
+2. Create span: ctx, span := tracer.Start(r.Context(), "operation")
+   ↓ (ctx now contains trace_id + span_id)
+3. Record metric WITH THAT CONTEXT:
+   counter.Add(ctx, 1, ...)  ← THE KEY: use ctx from span!
+   ↓
+4. OTLP Exporter attaches exemplar:
+   metric_value: 1
+   exemplar: {
+     trace_id: "abc123...",
+     span_id: "def456...",
+     timestamp: 1234567890
+   }
+   ↓
+5. OTel Collector forwards with exemplar preserved
+   ↓
+6. Prometheus stores metric + exemplar via remote write
+   ↓
+7. Grafana queries /api/v1/query_exemplars
+   ↓
+8. Shows clickable dots on time series graph
+   ↓
+9. Click dot → Jump directly to that trace in Tempo!
+```
+
+**Architecture Change: Why We Switched Approaches**
+
+**❌ Original Plan (Doesn't Support Exemplars):**
+
+```
+┌──────────┐     Prometheus      ┌────────────┐
+│ Services │───→ Bridge Exporter │ Prometheus │
+└──────────┘     /metrics (pull)  └────────────┘
+                      ↑
+              NO exemplar support
+```
+
+**Problem Discovered**: 
+- The OTel Prometheus bridge exporter (`go.opentelemetry.io/otel/exporters/prometheus`) **does not emit exemplars** in the metrics exposition format
+- Even when recording metrics with span context, exemplars are lost
+- This is a known limitation of the bridge exporter
+
+**✅ Updated Architecture (Full Exemplar Support):**
+
+```
+┌──────────┐   OTLP    ┌────────────────┐  Remote Write  ┌────────────┐
+│ Services │──────────→│ OTel Collector │───────────────→│ Prometheus │
+└──────────┘   (push)  └────────────────┘  (with exempl) └────────────┘
+                              ↓                                  ↓
+                       Preserves exemplars              Stores exemplars
+                       in OTLP protocol                 in TSDB
+                                                              ↓
+                                                         ┌─────────┐
+                                                         │ Grafana │
+                                                         └─────────┘
+                                                        Shows dots, links
+                                                        to Tempo traces
+```
+
+**Why This Works:**
+1. **OTLP Protocol**: Natively supports exemplars (unlike text exposition)
+2. **OTel Collector**: Preserves exemplars when routing metrics
+3. **Remote Write**: Prometheus remote write protocol supports exemplars
+4. **Grafana Integration**: Can query exemplars and link to Tempo
+
+**Code Changes Required:**
+
+**Before (Bridge Exporter - Task 3.2):**
+```go
+// services/shared/telemetry/metrics.go
+import "go.opentelemetry.io/otel/exporters/prometheus"
+
+func InitMetrics(serviceName, serviceVersion string) error {
+    // Create Prometheus exporter (bridge)
+    exporter, _ := prometheus.New()
+    
+    // MeterProvider with reader (pull model)
+    MeterProvider = metric.NewMeterProvider(
+        metric.WithReader(exporter),  // Prometheus pulls from /metrics
+        metric.WithResource(resource),
+    )
+    
+    otel.SetMeterProvider(MeterProvider)
+    return nil
+}
+
+// In each service main.go
+http.Handle("/metrics", promhttp.Handler())  // Expose endpoint for scraping
+```
+
+**After (OTLP Exporter - With Exemplars):**
+```go
+// services/shared/telemetry/metrics.go
+import (
+    "go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
+    "time"
+)
+
+func InitMetrics(serviceName, serviceVersion string) error {
+    // Get OTel Collector endpoint
+    endpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+    if endpoint == "" {
+        endpoint = "localhost:4317"
+    }
+    
+    // Create OTLP metric exporter (push model)
+    exporter, _ := otlpmetricgrpc.New(
+        ctx,
+        otlpmetricgrpc.WithEndpoint(endpoint),
+        otlpmetricgrpc.WithInsecure(),
+    )
+    
+    // MeterProvider with periodic reader (push model)
+    MeterProvider = metric.NewMeterProvider(
+        metric.WithReader(metric.NewPeriodicReader(exporter,
+            metric.WithInterval(10*time.Second),  // Push every 10s
+        )),
+        metric.WithResource(resource),
+    )
+    
+    otel.SetMeterProvider(MeterProvider)
+    return nil
+}
+
+// NO /metrics endpoint needed - metrics pushed to collector
+```
+
+**OTel Collector Configuration:**
+
+**File**: `configs/otel-collector-config.yml`
+
+```yaml
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: "0.0.0.0:4317"
+      http:
+        endpoint: "0.0.0.0:4318"
+
+processors:
+  batch:
+    timeout: 10s
+    send_batch_size: 100
+
+exporters:
+  # Send traces to Tempo
+  otlp:
+    endpoint: tempo:4317
+    tls:
+      insecure: true
+  
+  # Send metrics to Prometheus with exemplars
+  prometheusremotewrite:
+    endpoint: http://prometheus:9090/api/v1/write
+    tls:
+      insecure: true
+  
+  debug:
+    verbosity: normal
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp, debug]
+    
+    # NEW: Metrics pipeline
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [prometheusremotewrite, debug]
+```
+
+**Prometheus Configuration Changes:**
+
+**File**: `docker-compose.yml`
+
+```yaml
+prometheus:
+  image: prom/prometheus:latest
+  container_name: observability-prometheus
+  ports:
+    - "9090:9090"
+  volumes:
+    - ./configs/prometheus.yml:/etc/prometheus/prometheus.yml
+    - prometheus-data:/prometheus
+  command:
+    - '--config.file=/etc/prometheus/prometheus.yml'
+    - '--storage.tsdb.path=/prometheus'
+    - '--web.enable-remote-write-receiver'    # CRITICAL: Accept metrics via remote write
+    - '--enable-feature=exemplar-storage'      # CRITICAL: Store exemplars
+    - '--storage.tsdb.retention.time=15d'      # Keep data for 15 days
+```
+
+**⚠️ Important**: The flag is `--web.enable-remote-write-receiver` (NOT `--enable-feature=remote-write-receiver`)
+
+**File**: `configs/prometheus.yml`
+
+```yaml
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+# No scrape configs for application metrics (they're pushed via remote write)
+scrape_configs:
+  # Only scrape Prometheus itself for self-monitoring
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]
+```
+
+**Service Environment Variables:**
+
+```yaml
+# docker-compose.yml - For each service
+environment:
+  - OTEL_EXPORTER_OTLP_ENDPOINT=otel-collector:4317
+  - OTEL_METRICS_EXEMPLAR_FILTER=with_sampled_trace  # Only attach when trace is sampled
+```
+
+**Recording Metrics with Span Context - THE CRITICAL PART:**
+
+```go
+// ✅ CORRECT: Record with span context
+func createOrder(w http.ResponseWriter, r *http.Request) {
+    // Start span - THIS CREATES THE TRACE CONTEXT
+    tracer := otel.Tracer("api-service")
+    ctx, span := tracer.Start(r.Context(), "create_order")
+    defer span.End()
+    
+    // Record counter with SAME context that has trace_id/span_id
+    httpRequestCounter.Add(ctx, 1,  // ← ctx is the key!
+        metric.WithAttributes(
+            attribute.String("method", r.Method),
+            attribute.String("endpoint", "/orders"),
+        ),
+    )
+    
+    // Record histogram with context
+    orderAmount.Record(ctx, order.Amount,  // ← ctx contains trace info!
+        metric.WithAttributes(
+            attribute.String("product", order.Product),
+        ),
+    )
+    
+    // All metrics recorded within this function use ctx
+    ordersCounter.Add(ctx, 1,
+        metric.WithAttributes(
+            attribute.String("status", "completed"),
+        ),
+    )
+}
+
+// ❌ WRONG: Record without span context
+func badExample(w http.ResponseWriter, r *http.Request) {
+    // No trace context!
+    httpRequestCounter.Add(context.Background(), 1, ...)  // Won't have trace_id
+    
+    // Or using r.Context() before creating span
+    httpRequestCounter.Add(r.Context(), 1, ...)  // May not have your business span
+}
+```
+
+**Pattern for HTTP Handlers:**
+
+```go
+// OPTION 1: Increment AFTER starting manual span (targets business span)
+func handleOrders(w http.ResponseWriter, r *http.Request) {
+    switch r.Method {
+    case http.MethodPost:
+        createOrder(w, r)  // Will create span and record metrics
+    }
+}
+
+func createOrder(w http.ResponseWriter, r *http.Request) {
+    ctx, span := tracer.Start(r.Context(), "create_order")
+    defer span.End()
+    
+    // Record with business span context
+    httpRequestCounter.Add(ctx, 1, ...)
+    
+    // ... rest of logic ...
+}
+
+// OPTION 2: Use HTTP server span from otelhttp (simpler)
+func handleOrders(w http.ResponseWriter, r *http.Request) {
+    // r.Context() already has server span from otelhttp.NewHandler()
+    httpRequestCounter.Add(r.Context(), 1, ...)
+    
+    // Then create business span
+    ctx, span := tracer.Start(r.Context(), "create_order")
+    defer span.End()
+}
+```
+
+**Verification Steps:**
+
+**1. Check Metrics are Flowing to Prometheus:**
+```bash
+curl 'http://localhost:9090/api/v1/query?query=http_requests_total'
+```
+
+Expected: See metric data
+
+**2. Check for Exemplars:**
+```bash
+curl 'http://localhost:9090/api/v1/query_exemplars?query=http_requests_total' | jq .
+```
+
+Expected output:
+```json
+{
+  "status": "success",
+  "data": [{
+    "seriesLabels": {
+      "__name__": "http_requests_total",
+      "endpoint": "/orders",
+      "method": "POST"
+    },
+    "exemplars": [{
+      "labels": {
+        "span_id": "6ea4cbdab1ad30f9",
+        "trace_id": "85e5fb4af1982d8e4fe73ad45d277537"
+      },
+      "value": "1",
+      "timestamp": 1760089313.721
+    }]
+  }]
+}
+```
+
+**3. View in Grafana (Phase 6):**
+   - Go to Explore → Select Prometheus
+   - Query: `rate(http_requests_total[1m])`
+   - Panel type: Time series
+   - Enable "Show exemplars" toggle in panel settings
+   - See **diamond/dot markers** on the graph
+   - Hover over dot → See trace info
+   - Click dot → **Jump directly to trace in Tempo**
+
+**Why Exemplars Don't Show in Metrics Text Output:**
+
+```bash
+curl http://localhost:8080/metrics
+# You WON'T see trace_id here - that's expected!
+```
+
+Exemplars are **NOT visible** in the Prometheus text exposition format. They're stored internally in Prometheus TSDB and accessed via the exemplars API endpoint (`/api/v1/query_exemplars`). Grafana uses this API to overlay exemplar dots on time series graphs.
+
+**Grafana Data Source Configuration for Exemplars:**
+
+**File**: `configs/grafana/datasources.yml`
+
+```yaml
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    url: http://prometheus:9090
+    isDefault: true
+    jsonData:
+      timeInterval: "15s"
+      # Link exemplars to Tempo traces
+      exemplarTraceIdDestinations:
+        - datasourceUid: tempo
+          name: trace_id
+    editable: true
+  
+  - name: Tempo
+    uid: tempo
+    type: tempo
+    url: http://tempo:3200
+    # ... tempo config ...
+```
+
+**Summary of All Changes:**
+
+| Component | Before (Phase 3 Original) | After (With Exemplars) | Why Changed |
+|-----------|--------------------------|------------------------|-------------|
+| **Metrics Export** | Prometheus bridge | OTLP gRPC | Bridge doesn't support exemplars |
+| **Export Model** | Pull (scrape) | Push (OTLP) | OTLP preserves exemplars |
+| **Metrics Endpoint** | /metrics exposed | No endpoint | Push to collector instead |
+| **Prometheus Ingestion** | Scrape configs | Remote write | Remote write supports exemplars |
+| **Prometheus Flag** | (none) | --web.enable-remote-write-receiver | Required for remote write |
+| **OTel Collector** | Traces only | Traces + Metrics | Route metrics to Prometheus |
+| **Service Dependencies** | prometheus exporter | otlpmetricgrpc | Different export protocol |
+
+**Dependencies Changed:**
+
+```bash
+# Task 3.1 - REMOVE (if already added)
+go get go.opentelemetry.io/otel/exporters/prometheus
+go get github.com/prometheus/client_golang/prometheus/promhttp
+
+# Task 3.1 - ADD INSTEAD
+go get go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc
+```
+
+**When to Apply These Changes:**
+
+- **During Task 3.2**: When setting up metrics initialization
+- **Before Task 3.6**: Before configuring Prometheus
+- **Applies to**: All three services (api, inventory, payment)
+
+**Key Takeaways:**
+
+1. ✅ **Exemplars link metrics → traces** (click metric spike → see trace)
+2. ✅ **Only Counters and Histograms** support exemplars (not Gauges)
+3. ✅ **Must record with span context**: `counter.Add(ctx, 1, ...)`
+4. ✅ **OTel Prometheus bridge doesn't support exemplars** (limitation)
+5. ✅ **Solution**: OTLP → Collector → Remote Write → Prometheus
+6. ✅ **Grafana shows exemplars** as clickable dots on time series
+7. ✅ **Critical for observability**: Jump from aggregate metrics to specific traces
+8. ✅ **Enables root cause analysis**: "25% errors" → "these 3 traces failed"
+
+**Real-World Example:**
+
+```
+Scenario: Order success rate drops from 95% → 70%
+
+Without Exemplars:
+1. See metric drop in dashboard
+2. Guess which orders failed
+3. Search logs blindly
+4. Take 30+ minutes to debug
+
+With Exemplars:
+1. See metric drop in dashboard
+2. Click exemplar dot on graph
+3. Jump to failed trace
+4. See "Payment service timeout"
+5. Debug complete in 2 minutes! ✨
+```
+
+---
+
+#### Task 3.7: Add Prometheus to Docker Compose
 
 **Updates**: `docker-compose.yml`
 
@@ -2761,59 +3260,91 @@ apiVersion: 1
 datasources:
   # Prometheus - Metrics
   - name: Prometheus
+    uid: prometheus
     type: prometheus
     access: proxy
     url: http://prometheus:9090
     isDefault: true
     jsonData:
-      timeInterval: "15s"
+      timeInterval: "10s"
+      # Link exemplars to Tempo traces (for metrics → traces correlation)
+      exemplarTraceIdDestinations:
+        - datasourceUid: tempo
+          name: trace_id
     editable: true
     
   # Tempo - Distributed Tracing
   - name: Tempo
+    uid: tempo
     type: tempo
     access: proxy
     url: http://tempo:3200
     jsonData:
+      # Traces → Logs correlation
       tracesToLogs:
         datasourceUid: loki
-        tags: ['trace_id']
-        mappedTags: [{ key: 'trace_id', value: 'trace_id' }]
+        tags: ["trace_id", "traceId"]
+        mappedTags:
+          - key: "trace_id"
+            value: "trace_id"
         mapTagNamesEnabled: true
-        spanStartTimeShift: '-1h'
-        spanEndTimeShift: '1h'
+        spanStartTimeShift: "-1h"
+        spanEndTimeShift: "1h"
+        filterByTraceID: true
+        filterBySpanID: false
+      # Traces → Metrics correlation
+      tracesToMetrics:
+        datasourceUid: prometheus
+      # Service map visualization
       serviceMap:
         datasourceUid: prometheus
+      # Node graph visualization
       nodeGraph:
         enabled: true
+      # Loki search integration
+      lokiSearch:
+        datasourceUid: loki
     editable: true
     
   # Loki - Logs
   - name: Loki
+    uid: loki
     type: loki
     access: proxy
     url: http://loki:3100
     jsonData:
+      maxLines: 1000
+      # Logs → Traces correlation (derived field extracts trace_id)
       derivedFields:
         - datasourceUid: tempo
-          matcherRegex: "trace_id[\"=:]([0-9a-fA-F]+)"
+          matcherRegex: '"trace_id":"([0-9a-fA-F]{32})"'
           name: TraceID
           url: "$${__value.raw}"
-        - datasourceUid: tempo
-          matcherRegex: "\"trace_id\":\"([0-9a-fA-F]+)\""
-          name: TraceID
-          url: "$${__value.raw}"
+          urlDisplayLabel: "View Trace"
     editable: true
 ```
 
 **Configuration Breakdown:**
 
-| Setting | Purpose | Benefit |
-|---------|---------|---------|
-| **tracesToLogs** | Link traces → logs | Click trace to see logs |
-| **derivedFields** | Extract TraceID from logs | Click log to see trace |
-| **serviceMap** | Show service dependencies | Visual architecture |
-| **nodeGraph** | Visualize trace flow | Understand relationships |
+| Setting | Purpose | Direction | Benefit |
+|---------|---------|-----------|---------|
+| **exemplarTraceIdDestinations** | Link metric exemplars to traces | Metrics → Traces | Click metric spike → see exact trace |
+| **tracesToLogs** | Link traces to logs | Traces → Logs | Click span → see related logs |
+| **derivedFields** | Extract trace_id from logs | Logs → Traces | Click log entry → jump to trace |
+| **tracesToMetrics** | Link traces to metrics | Traces → Metrics | See metrics for traced service |
+| **serviceMap** | Show service dependencies | Traces → Visual | Visualize architecture |
+| **nodeGraph** | Visualize trace flow | Traces → Visual | Understand call hierarchy |
+| **lokiSearch** | Search logs from Tempo | Traces → Logs | Find logs for specific trace |
+
+**Complete Correlation Matrix:**
+
+```
+Prometheus ←→ Tempo ←→ Loki
+    ↑            ↑         ↑
+Exemplars   tracesToLogs  derivedFields
+(metrics→   (traces→      (logs→
+ traces)     logs)         traces)
+```
 
 **⚠️ Important: Enable Tempo Metrics Generator**
 
@@ -3233,18 +3764,235 @@ Grafana connects all three pillars via **TraceID**!
 
 **Configuration for Drilldowns:**
 
-**Already configured in datasources.yml:**
+**Already configured in datasources.yml (from Task 6.2):**
+
 ```yaml
+# Prometheus → Tempo (metrics to traces via exemplars)
+exemplarTraceIdDestinations:
+  - datasourceUid: tempo
+    name: trace_id
+
 # Tempo → Loki (traces to logs)
 tracesToLogs:
   datasourceUid: loki
-  tags: ['trace_id']
+  tags: ["trace_id", "traceId"]
+  mappedTags:
+    - key: "trace_id"
+      value: "trace_id"
+  mapTagNamesEnabled: true
+  spanStartTimeShift: "-1h"
+  spanEndTimeShift: "1h"
+  filterByTraceID: true
+  filterBySpanID: false
 
-# Loki → Tempo (logs to traces)
+# Loki → Tempo (logs to traces via derived fields)
 derivedFields:
   - datasourceUid: tempo
-    matcherRegex: "trace_id\":\"([0-9a-fA-F]+)"
+    matcherRegex: '"trace_id":"([0-9a-fA-F]{32})"'
     name: TraceID
+    url: "$${__value.raw}"
+    urlDisplayLabel: "View Trace"
+```
+
+**How Each Correlation Works:**
+
+1. **Metrics → Traces (Exemplars)**:
+   - Prometheus stores exemplar with trace_id
+   - Grafana queries exemplars API
+   - Shows dots on time series
+   - Click dot → Opens trace in Tempo
+
+2. **Traces → Logs**:
+   - Tempo extracts trace_id from span
+   - Builds Loki query: `{} | json | trace_id="abc123"`
+   - Time range: ±1 hour around span
+   - Click "Logs for this span" → Opens Loki
+
+3. **Logs → Traces**:
+   - Regex extracts 32-char hex trace_id from logs
+   - Creates clickable link
+   - Click link → Opens trace in Tempo
+
+**Flow 4: Metrics → Traces (via Exemplars) ✨ NEW!**
+
+```
+1. See spike in metric graph
+   rate(http_requests_total[1m])
+   
+2. Notice diamond/dot markers on graph (exemplars)
+   
+3. Hover over dot
+   → See trace_id, span_id, timestamp
+   
+4. Click dot
+   → Jump DIRECTLY to that specific trace in Tempo!
+   
+5. No time range guessing
+   → Instant root cause analysis
+```
+
+**Enabling Exemplars in Grafana:**
+
+**Prerequisites** (from Task 3.6):
+- ✅ Services record metrics with span context
+- ✅ OTel Collector forwards with exemplars
+- ✅ Prometheus has exemplar storage enabled
+- ✅ Grafana datasource configured with exemplarTraceIdDestinations
+
+**How to View Exemplars:**
+
+**Method 1: Explore View**
+```
+1. Go to Explore
+2. Select: Prometheus datasource
+3. Query: rate(http_requests_total[1m])
+4. Visualization: Graph (time series)
+5. Click "Options" button
+6. Toggle ON: "Show exemplars"
+7. Look for diamond/dot markers on the graph
+8. Hover → See trace info
+9. Click → Jump to trace!
+```
+
+**Method 2: Dashboard Panel**
+```
+1. Create/Edit a dashboard
+2. Add Time series panel
+3. Query: increase(orders_total[5m])
+4. Panel settings → Standard options
+5. Enable: "Exemplars"
+6. Save panel
+7. Dots appear on metric spikes
+8. Click to drill down
+```
+
+**Best Practices for Exemplars:**
+
+| What | Why |
+|------|-----|
+| Use Time series visualization | Other types don't show exemplars |
+| Use rate() or increase() queries | Better for seeing trends + exemplars |
+| Enable "Show exemplars" toggle | Not on by default |
+| Generate traffic first | Need actual requests with traces |
+| Use counter/histogram metrics | Gauges don't have exemplars |
+
+**Troubleshooting Exemplars:**
+
+**Problem**: No dots showing on graph
+
+**Solutions**:
+1. **Check metrics have span context**:
+   ```bash
+   curl 'http://localhost:9090/api/v1/query_exemplars?query=http_requests_total' | jq .
+   ```
+   Should show trace_id and span_id
+
+2. **Verify Prometheus flag**:
+   ```bash
+   docker inspect observability-prometheus --format='{{.Args}}'
+   ```
+   Should include: `--enable-feature=exemplar-storage`
+
+3. **Check Grafana datasource config**:
+   - Settings → Data Sources → Prometheus
+   - Look for "Exemplars" section
+   - Should have: datasourceUid: tempo, name: trace_id
+
+4. **Ensure traffic exists**:
+   ```bash
+   # Generate some orders
+   for i in {1..5}; do
+     curl -X POST http://localhost:8080/orders \
+       -H 'Content-Type: application/json' \
+       -d '{"product":"laptop","quantity":1,"amount":999.99}'
+   done
+   ```
+
+5. **Wait for metric push**:
+   - Metrics pushed every 10 seconds
+   - Wait 15 seconds after generating traffic
+
+**Example Queries That Show Exemplars Well:**
+
+```promql
+# HTTP request rate by endpoint
+rate(http_requests_total[1m])
+
+# New orders in last 5 minutes
+increase(orders_total[5m])
+
+# Payment success vs failure rates
+sum(rate(payments_total[1m])) by (status)
+
+# Request latency histogram
+histogram_quantile(0.95, rate(http_request_duration_milliseconds_bucket[5m]))
+```
+
+**Exemplar Workflow - Full Demo:**
+
+```
+Step 1: Create dashboard panel
+- Query: rate(orders_total{status="failed"}[5m])
+- Type: Time series
+- Enable exemplars
+
+Step 2: Generate mixed traffic
+# Successful orders
+for i in {1..10}; do
+  curl -X POST http://localhost:8080/orders \
+    -H 'Content-Type: application/json' \
+    -d '{"product":"laptop","quantity":1,"amount":999.99}'
+  sleep 1
+done
+
+# Failed orders (insufficient inventory)
+for i in {1..3}; do
+  curl -X POST http://localhost:8080/orders \
+    -H 'Content-Type: application/json' \
+    -d '{"product":"rare-item","quantity":100,"amount":5000}'
+  sleep 1
+done
+
+Step 3: View in Grafana
+- See spike in failed orders
+- Click exemplar dot
+- Jump to failed order trace
+- See "insufficient inventory" error
+- Click "Logs for this span"
+- See detailed error message
+
+Time saved: Debug in 30 seconds instead of 30 minutes!
+```
+
+**Correlation Summary:**
+
+| From | To | How | Use Case |
+|------|----|----|----------|
+| **Metrics** | Traces | Exemplar dots | Find trace causing metric spike |
+| **Metrics** | Traces | Time range filter | Search traces in time window |
+| **Traces** | Logs | "Logs for span" button | See logs for specific request |
+| **Logs** | Traces | Derived field (trace_id) | Find trace from log entry |
+| **Traces** | Metrics | Service graph | See service dependencies |
+
+**The Complete Drilldown Experience:**
+
+```
+🚨 ALERT: Error rate spiked to 25%!
+
+Without Exemplars:
+1. See alert
+2. Go to logs, search errors
+3. Find trace_id in log
+4. Search trace by ID
+5. Analyze trace
+Total time: 5-10 minutes ⏱️
+
+With Exemplars:
+1. See alert
+2. Click exemplar dot on graph
+3. Instantly in failed trace
+4. See root cause
+Total time: 30 seconds ⚡
 ```
 
 ---
@@ -3519,9 +4267,10 @@ By end of Phase 6, you'll have:
 - ✅ Prometheus, Loki, Tempo all connected
 - ✅ Ability to query metrics, traces, logs
 - ✅ Drilldowns working (metrics ↔ traces ↔ logs)
+- ✅ **Exemplars enabled** (click metrics → jump to traces) ⭐
 - ✅ Custom dashboards for your services
-- ✅ Complete observability workflow
-- ✅ Power to debug any issue!
+- ✅ Complete observability workflow with instant root cause analysis
+- ✅ Power to debug any issue in seconds!
 
 **What You Can Do Now:**
 ```
@@ -3551,6 +4300,7 @@ Fix and verify!
 | **PromQL** | Prometheus query language | `rate(orders_total[5m])` |
 | **LogQL** | Loki query language | `{service="api"}` |
 | **TraceID** | Unique trace identifier | Links metrics/logs/traces |
+| **Exemplar** | Example metric point with trace link | Clickable dot on graph → trace |
 | **Drilldown** | Jump between views | Click metric → see trace |
 | **Derived Field** | Extracted clickable link | TraceID in logs |
 | **Service Map** | Visual service dependencies | Diagram of API → services |
