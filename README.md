@@ -53,10 +53,11 @@ curl -X POST http://localhost:8080/orders \
 
 1. Open http://localhost:3000 (auto-login enabled)
 2. Go to **Explore**
-3. Select **Prometheus** → Query: `rate(http_requests_total[1m])`
+3. Select **Prometheus** → Query: `http_requests_total`
 4. Enable **"Show exemplars"** → See clickable dots
-5. Click dot → Jump to trace in Tempo
-6. Click **"Logs for this span"** → See logs in Loki
+5. Run Query
+6. Click dot → Jump to trace in Tempo
+7. Go to **Drilldown** → **Logs** → **api-service** → **Show logs** → Click log → **Trace ID** → **Tempo link**
 
 **🎉 You just navigated from metrics → traces → logs in seconds!**
 
@@ -165,6 +166,13 @@ Prometheus ←──exemplars──→ Tempo ←──tracesToLogs──→ Loki
 - keyboard: 30
 - monitor: 15
 - headphones: 25
+
+**⚠️ Known Bug - Stock Never Decrements:**
+For testing purposes, note that the current implementation has a critical bug where stock is never actually decremented after successful orders. The API service only checks inventory but never calls the reserve endpoint, so stock levels remain unchanged regardless of successful orders. This means:
+- All inventory checks will pass (stock always appears available)
+- Orders are marked as "completed" but no actual stock is reserved
+- Perfect for testing observability features without running out of stock
+- Stock levels will always remain at initial values
 
 ### 3. Payment Service (Port 8082)
 **Processes payments** (simulated with 90% success rate).
@@ -372,6 +380,7 @@ API Service (create_order)
 ```
 
 **Access Tempo:** http://localhost:3200/api/search
+- Tempo’s search API by default searches a recent time window
 
 **Search traces in Grafana:**
 - Go to Explore → Tempo
@@ -400,6 +409,7 @@ API Service (create_order)
 - `ERROR` - Error conditions
 
 **Access Loki:** http://localhost:3100
+- If visiting http://localhost:3100 in your browser gives 404 page not found, it’s not necessarily an error — it just means Loki’s root path (/) doesn’t serve an HTML page or default route.
 
 **Example LogQL Queries:**
 ```logql
@@ -442,8 +452,8 @@ Exemplars link **metric spikes to specific traces**, enabling instant root cause
 ### View Exemplars in Grafana
 
 1. Go to **Explore** → Select **Prometheus**
-2. Query: `rate(http_requests_total[1m])`
-3. Visualization: **Time series** (Graph)
+2. Query: `http_requests_total`
+3. Run Query
 4. Enable **"Show exemplars"** toggle
 5. Generate traffic (see test scenarios below)
 6. Look for **diamond/dot markers** on graph
