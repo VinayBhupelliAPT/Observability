@@ -1,7 +1,7 @@
-# Simple Dockerfile for Payment Service
-FROM golang:alpine
+# Dockerfile for Payment Service with Auto-Instrumentation Support
+FROM golang:1.21-alpine AS builder
 
-WORKDIR /app
+WORKDIR /build
 
 # Copy go mod files
 COPY go.mod go.sum ./
@@ -13,9 +13,16 @@ COPY services/ ./services/
 # Build the Payment service
 RUN go build -o payment-service ./services/payment/main.go
 
+# Runtime stage - use Alpine for minimal size
+FROM alpine:latest
+
+WORKDIR /app
+
+# Copy the binary from builder
+COPY --from=builder /build/payment-service .
+
 # Expose port
 EXPOSE 8082
 
 # Run the service
 CMD ["./payment-service"]
-

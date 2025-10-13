@@ -1,6 +1,17 @@
 # Observability Stack - Complete Monitoring & Tracing System
 
-A production-ready observability stack demonstrating the complete integration of **metrics**, **traces**, and **logs** using OpenTelemetry, Prometheus, Tempo, Loki, and Grafana.
+A production-ready observability stack demonstrating the complete integration of **metrics**, **traces**, and **logs** using **OpenTelemetry Auto-Instrumentation**, Prometheus, Tempo, Loki, and Grafana.
+
+## 🎉 **NEW: Auto-Instrumentation via eBPF**
+
+This project now uses **OpenTelemetry Auto-Instrumentation** to provide **zero-code observability**! 
+
+✅ **No OpenTelemetry imports in code**  
+✅ **Automatic trace propagation**  
+✅ **Automatic HTTP & database instrumentation**  
+✅ **Simpler codebase**
+
+**📖 Learn more:** [AUTO_INSTRUMENTATION.md](AUTO_INSTRUMENTATION.md)
 
 ## 🚀 Quick Start
 

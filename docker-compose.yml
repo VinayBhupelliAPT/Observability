@@ -105,8 +105,6 @@ services:
     ports:
       - "8080:8080"
     environment:
-      - OTEL_EXPORTER_OTLP_ENDPOINT=otel-collector:4317
-      - OTEL_METRICS_EXEMPLAR_FILTER=with_sampled_trace
       - DB_HOST=postgres
       - DB_PORT=5432
       - DB_USER=admin
@@ -114,6 +112,9 @@ services:
       - DB_NAME=orders_db
       - INVENTORY_SERVICE_URL=http://inventory-service:8081
       - PAYMENT_SERVICE_URL=http://payment-service:8082
+    volumes:
+      - api-app:/app
+    pid: "host"
     depends_on:
       postgres:
         condition: service_healthy
@@ -124,6 +125,26 @@ services:
       payment-service:
         condition: service_started
 
+  # Auto-instrumentation for API Service
+  api-auto-instrumentation:
+    image: ghcr.io/open-telemetry/opentelemetry-go-instrumentation/autoinstrumentation-go:latest
+    container_name: observability-api-auto
+    privileged: true
+    pid: "host"
+    environment:
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
+      - OTEL_GO_AUTO_TARGET_EXE=/app/api-service
+      - OTEL_SERVICE_NAME=api-service
+      - OTEL_PROPAGATORS=tracecontext,baggage
+      - OTEL_METRICS_EXPORTER=otlp
+      - OTEL_TRACES_EXPORTER=otlp
+    volumes:
+      - api-app:/app
+      - /proc:/host/proc
+    depends_on:
+      - api-service
+      - otel-collector
+
   # Inventory Service
   inventory-service:
     build:
@@ -132,10 +153,30 @@ services:
     container_name: observability-inventory
     ports:
       - "8081:8081"
-    environment:
-      - OTEL_EXPORTER_OTLP_ENDPOINT=otel-collector:4317
-      - OTEL_METRICS_EXEMPLAR_FILTER=with_sampled_trace
+    volumes:
+      - inventory-app:/app
+    pid: "host"
     depends_on:
+      - otel-collector
+
+  # Auto-instrumentation for Inventory Service
+  inventory-auto-instrumentation:
+    image: ghcr.io/open-telemetry/opentelemetry-go-instrumentation/autoinstrumentation-go:latest
+    container_name: observability-inventory-auto
+    privileged: true
+    pid: "host"
+    environment:
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
+      - OTEL_GO_AUTO_TARGET_EXE=/app/inventory-service
+      - OTEL_SERVICE_NAME=inventory-service
+      - OTEL_PROPAGATORS=tracecontext,baggage
+      - OTEL_METRICS_EXPORTER=otlp
+      - OTEL_TRACES_EXPORTER=otlp
+    volumes:
+      - inventory-app:/app
+      - /proc:/host/proc
+    depends_on:
+      - inventory-service
       - otel-collector
 
   # Payment Service
@@ -146,10 +187,30 @@ services:
     container_name: observability-payment
     ports:
       - "8082:8082"
-    environment:
-      - OTEL_EXPORTER_OTLP_ENDPOINT=otel-collector:4317
-      - OTEL_METRICS_EXEMPLAR_FILTER=with_sampled_trace
+    volumes:
+      - payment-app:/app
+    pid: "host"
     depends_on:
+      - otel-collector
+
+  # Auto-instrumentation for Payment Service
+  payment-auto-instrumentation:
+    image: ghcr.io/open-telemetry/opentelemetry-go-instrumentation/autoinstrumentation-go:latest
+    container_name: observability-payment-auto
+    privileged: true
+    pid: "host"
+    environment:
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
+      - OTEL_GO_AUTO_TARGET_EXE=/app/payment-service
+      - OTEL_SERVICE_NAME=payment-service
+      - OTEL_PROPAGATORS=tracecontext,baggage
+      - OTEL_METRICS_EXPORTER=otlp
+      - OTEL_TRACES_EXPORTER=otlp
+    volumes:
+      - payment-app:/app
+      - /proc:/host/proc
+    depends_on:
+      - payment-service
       - otel-collector
 
   # Grafana - Visualization & Dashboards (Phase 6)
@@ -176,6 +237,9 @@ volumes:
   tempo-data:
   loki-data:
   grafana-data:
+  api-app:
+  inventory-app:
+  payment-app:
 
 networks:
   default:
