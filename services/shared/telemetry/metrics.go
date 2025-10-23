@@ -4,11 +4,12 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"time"
 
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.21.0"
@@ -19,21 +20,35 @@ var MeterProvider *metric.MeterProvider
 
 // InitMetrics initializes OpenTelemetry metrics with OTLP exporter
 // This sets up the MeterProvider which creates Meters for collecting metrics
-// Metrics are sent to OTel Collector, which forwards to Prometheus with exemplar support
+// Metrics are sent directly to Prometheus via OTLP HTTP with exemplar support
 func InitMetrics(serviceName, serviceVersion string) error {
 	ctx := context.Background()
 
-	// Step 1: Create OTLP metric exporter (sends to Collector via gRPC)
-	// Use environment variable or default to localhost
-	endpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
-	if endpoint == "" {
-		endpoint = "localhost:4317" // Default for running on host
+	// Step 1: Create OTLP metric exporter (sends to Prometheus via HTTP)
+	// Prometheus OTLP endpoint: http://prometheus:9090/api/v1/otlp/v1/metrics
+	// otlpmetrichttp expects endpoint (host:port) and urlPath separately
+
+	// Read full endpoint from environment
+	fullEndpoint := os.Getenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
+	if fullEndpoint == "" {
+		fullEndpoint = "http://localhost:9090/api/v1/otlp/v1/metrics"
 	}
 
-	exporter, err := otlpmetricgrpc.New(
+	// Parse the URL to extract host and path
+	parsedURL, err := url.Parse(fullEndpoint)
+	if err != nil {
+		return fmt.Errorf("failed to parse OTLP metrics endpoint: %w", err)
+	}
+
+	// Extract host:port and path
+	endpoint := parsedURL.Host      // e.g., "prometheus:9090" or "localhost:9090"
+	urlPath := parsedURL.Path       // e.g., "/api/v1/otlp/v1/metrics"
+
+	exporter, err := otlpmetrichttp.New(
 		ctx,
-		otlpmetricgrpc.WithEndpoint(endpoint),
-		otlpmetricgrpc.WithInsecure(),
+		otlpmetrichttp.WithEndpoint(endpoint),
+		otlpmetrichttp.WithURLPath(urlPath),
+		otlpmetrichttp.WithInsecure(),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to create OTLP metric exporter: %w", err)
@@ -73,7 +88,7 @@ func InitMetrics(serviceName, serviceVersion string) error {
 	otel.SetMeterProvider(MeterProvider)
 
 	log.Printf("✅ Metrics initialized for service: %s (version: %s)", serviceName, serviceVersion)
-	log.Printf("📊 Metrics will be sent to OpenTelemetry Collector (%s) with exemplar support", endpoint)
+	log.Printf("📊 Metrics will be sent directly to Prometheus (%s) with exemplar support", fullEndpoint)
 
 	return nil
 }

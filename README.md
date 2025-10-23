@@ -92,11 +92,6 @@ curl -X POST http://localhost:8080/orders \
 └──────────────────────────────────────────────────────────────────┘
                                ↑
                     ┌──────────┴───────────┐
-                    │  OTel Collector      │
-                    │  (Telemetry Hub)     │
-                    └──────────┬───────────┘
-                               ↑
-                    ┌──────────┴───────────┐
                     │   OpenTelemetry      │
                     │   (Instrumented)     │
                     └──────────┬───────────┘
@@ -119,9 +114,9 @@ curl -X POST http://localhost:8080/orders \
 ### Telemetry Flow
 
 ```
-Services → OTLP (gRPC) → OTel Collector → {
-    Metrics  → Prometheus (Remote Write with Exemplars)
-    Traces   → Tempo (OTLP)
+Services → OTLP → {
+    Metrics  → Prometheus (OTLP HTTP with Exemplars)
+    Traces   → Tempo (OTLP gRPC)
     Logs     → Stdout → Promtail → Loki
 }
 ```
@@ -695,17 +690,11 @@ docker-compose logs otel-collector
 
 **Verify Prometheus scraping:**
 ```bash
-# Check if Prometheus can reach services
+# Check Prometheus targets (self-monitoring)
 curl http://localhost:9090/api/v1/targets
 
-# Check metrics are being pushed
-docker-compose logs otel-collector | grep -i metric
-```
-
-**Check OTel Collector:**
-```bash
-# Should see metric exports
-docker-compose logs otel-collector | grep "prometheusremotewrite"
+# Check service logs for metric export confirmation
+docker-compose logs api-service | grep -i metric
 ```
 
 ### No Traces Appearing
@@ -715,8 +704,8 @@ docker-compose logs otel-collector | grep "prometheusremotewrite"
 # Check Tempo is receiving traces
 curl http://localhost:3200/api/search?limit=10
 
-# Check OTel Collector trace export
-docker-compose logs otel-collector | grep -i trace
+# Check service logs for trace export confirmation
+docker-compose logs api-service | grep -i trace
 ```
 
 ### Exemplars Not Showing
@@ -731,10 +720,10 @@ docker-compose logs otel-collector | grep -i trace
    curl 'http://localhost:9090/api/v1/query_exemplars?query=http_requests_total'
    ```
 
-**Verify Prometheus flag:**
+**Verify Prometheus flags:**
 ```bash
 docker inspect observability-prometheus --format='{{.Args}}'
-# Should include: --web.enable-remote-write-receiver --enable-feature=exemplar-storage
+# Should include: --web.enable-otlp-receiver --enable-feature=exemplar-storage
 ```
 
 ### Logs Not Appearing in Loki
@@ -789,11 +778,10 @@ observability/
 ├── configs/
 │   ├── grafana/
 │   │   └── datasources.yml         # Grafana datasource config (correlations)
-│   ├── prometheus.yml              # Prometheus config (remote write)
-│   ├── tempo.yml                   # Tempo config
+│   ├── prometheus.yml              # Prometheus config (OTLP receiver)
+│   ├── tempo.yml                   # Tempo config (OTLP receiver)
 │   ├── loki.yml                    # Loki config
-│   ├── promtail.yml                # Promtail config (log scraping)
-│   └── otel-collector-config.yml   # OTel Collector (metrics + traces)
+│   └── promtail.yml                # Promtail config (log scraping)
 ├── docker-compose.yml              # Complete stack definition
 ├── init.sql                        # PostgreSQL initialization
 ├── go.mod                          # Go dependencies
@@ -808,19 +796,16 @@ observability/
 
 ### Key Configuration Highlights
 
-**OTel Collector** (`configs/otel-collector-config.yml`):
-- Receives metrics & traces via OTLP (gRPC/HTTP)
-- Forwards metrics to Prometheus via remote write (with exemplars)
-- Forwards traces to Tempo
-- Batches data for efficiency
-
 **Prometheus** (`docker-compose.yml`):
 ```yaml
 command:
-  - '--web.enable-remote-write-receiver'    # Accept metrics via remote write
+  - '--web.enable-otlp-receiver'             # Accept metrics via OTLP HTTP
   - '--enable-feature=exemplar-storage'      # Store exemplars for correlation
+  - '--enable-feature=promql-experimental-functions'  # Enable info() for queries
   - '--storage.tsdb.retention.time=15d'      # Keep data for 15 days
 ```
+
+**Tempo** - Receives traces directly via OTLP gRPC on port 4317
 
 **Grafana Datasources** (`configs/grafana/datasources.yml`):
 - **Prometheus**: `exemplarTraceIdDestinations` for metrics → traces
@@ -830,8 +815,11 @@ command:
 **Service Environment** (all services):
 ```yaml
 environment:
-  - OTEL_EXPORTER_OTLP_ENDPOINT=otel-collector:4317
+  - OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://tempo:4317
+  - OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://prometheus:9090/api/v1/otlp/v1/metrics
+  - OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
   - OTEL_METRICS_EXEMPLAR_FILTER=with_sampled_trace
+  - OTEL_SERVICE_NAME=<service-name>
 ```
 
 ---
@@ -887,9 +875,10 @@ This project follows a comprehensive 9-phase learning journey documented in **PL
 ### Architecture Decisions
 
 **Why OTLP Push Instead of Prometheus Scrape?**
-- The OTel Prometheus bridge exporter doesn't support exemplars
-- OTLP → Collector → Remote Write preserves exemplars
+- Native OTLP support in Prometheus (since v2.47+)
+- Direct push to Prometheus preserves exemplars
 - Enables metric-to-trace correlation (the killer feature)
+- Simpler architecture without intermediate collector
 
 **Why OpenTelemetry?**
 - Vendor-neutral standard
@@ -898,11 +887,11 @@ This project follows a comprehensive 9-phase learning journey documented in **PL
 - Rich ecosystem
 
 **Why This Stack?**
-- **Prometheus**: Industry standard for metrics
+- **Prometheus**: Industry standard for metrics with native OTLP support
 - **Tempo**: Cost-effective trace storage (no indexing)
 - **Loki**: Like Prometheus but for logs
 - **Grafana**: Unified visualization platform
-- **OTel Collector**: Vendor-agnostic telemetry pipeline
+- **OpenTelemetry**: Vendor-agnostic instrumentation standard
 
 ---
 
@@ -977,6 +966,9 @@ docker-compose restart api-service
 
 # Rebuild and restart
 docker-compose up --build api-service
+
+# View Prometheus logs for OTLP receiver
+docker-compose logs prometheus | grep -i otlp
 ```
 
 ---

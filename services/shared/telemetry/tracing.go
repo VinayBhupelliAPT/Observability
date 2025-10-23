@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
@@ -18,20 +19,24 @@ import (
 var TracerProvider *sdktrace.TracerProvider
 
 // InitTracing initializes OpenTelemetry tracing with OTLP exporter
-// This sends traces to OpenTelemetry Collector
+// This sends traces directly to Tempo via OTLP gRPC
 func InitTracing(serviceName, serviceVersion string) error {
 	ctx := context.Background()
 
-	// Step 1: Create OTLP exporter (sends to Collector via gRPC)
+	// Step 1: Create OTLP exporter (sends to Tempo via gRPC)
 	// Use environment variable or default to localhost
-	endpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+	endpoint := os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
 	if endpoint == "" {
-		endpoint = "localhost:4317" // Default for running on host
+		endpoint = "localhost:4317" // Default Tempo gRPC endpoint
 	}
+
+	// Remove http:// or https:// prefix if present (gRPC doesn't use it)
+	endpoint = strings.TrimPrefix(endpoint, "http://")
+	endpoint = strings.TrimPrefix(endpoint, "https://")
 
 	exporter, err := otlptracegrpc.New(
 		ctx,
-		otlptracegrpc.WithEndpoint(endpoint), // Collector gRPC endpoint
+		otlptracegrpc.WithEndpoint(endpoint), // Tempo gRPC endpoint
 		otlptracegrpc.WithInsecure(),         // No TLS for local dev
 	)
 	if err != nil {
@@ -83,7 +88,7 @@ func InitTracing(serviceName, serviceVersion string) error {
 	)
 
 	log.Printf("✅ Tracing initialized for service: %s (version: %s)", serviceName, serviceVersion)
-	log.Printf("📊 Traces will be sent to OpenTelemetry Collector (%s)", endpoint)
+	log.Printf("📊 Traces will be sent directly to Tempo (%s)", endpoint)
 	log.Println("🔗 Trace context propagation enabled (W3C Trace Context)")
 
 	return nil

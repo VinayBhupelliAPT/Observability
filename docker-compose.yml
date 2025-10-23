@@ -31,7 +31,7 @@ services:
       timeout: 5s
       retries: 5
 
-  # Prometheus - Metrics collection and storage
+  # Prometheus - Metrics collection and storage with OTLP receiver
   prometheus:
     image: prom/prometheus:latest
     container_name: observability-prometheus
@@ -44,34 +44,21 @@ services:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
       - '--storage.tsdb.retention.time=15d'  # Keep metrics for 15 days
-      - '--web.enable-remote-write-receiver'
-      - '--enable-feature=exemplar-storage'
+      - '--web.enable-otlp-receiver'         # Enable OTLP HTTP receiver
+      - '--enable-feature=exemplar-storage'  # Enable exemplar storage for trace correlation
+      - '--enable-feature=promql-experimental-functions'  # Enable info() function for queries
 
-  # Tempo - Distributed tracing backend
+  # Tempo - Distributed tracing backend with OTLP receiver
   tempo:
     image: grafana/tempo:latest
     container_name: observability-tempo
     command: ["-config.file=/etc/tempo.yml"]
     ports:
       - "3200:3200"   # Tempo HTTP (query API)
-      # Note: 4317 NOT exposed to host - only accessible via Docker network
+      - "4317:4317"   # OTLP gRPC receiver (for traces)
     volumes:
       - ./configs/tempo.yml:/etc/tempo.yml
       - tempo-data:/var/tempo
-
-  # OpenTelemetry Collector - Receives traces and sends to Tempo
-  otel-collector:
-    image: otel/opentelemetry-collector-contrib:latest
-    container_name: observability-otel-collector
-    command: ["--config=/etc/otel-collector-config.yml"]
-    ports:
-      - "4317:4317"   # OTLP gRPC receiver (services send here)
-      - "4318:4318"   # OTLP HTTP receiver
-      - "8888:8888"   # Collector metrics
-    volumes:
-      - ./configs/otel-collector-config.yml:/etc/otel-collector-config.yml
-    depends_on:
-      - tempo
 
   # Loki - Log aggregation system
   loki:
@@ -105,8 +92,11 @@ services:
     ports:
       - "8080:8080"
     environment:
-      - OTEL_EXPORTER_OTLP_ENDPOINT=otel-collector:4317
+      - OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://tempo:4317
+      - OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://prometheus:9090/api/v1/otlp/v1/metrics
+      - OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
       - OTEL_METRICS_EXEMPLAR_FILTER=with_sampled_trace
+      - OTEL_SERVICE_NAME=api-service
       - DB_HOST=postgres
       - DB_PORT=5432
       - DB_USER=admin
@@ -117,7 +107,9 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      otel-collector:
+      prometheus:
+        condition: service_started
+      tempo:
         condition: service_started
       inventory-service:
         condition: service_started
@@ -133,10 +125,14 @@ services:
     ports:
       - "8081:8081"
     environment:
-      - OTEL_EXPORTER_OTLP_ENDPOINT=otel-collector:4317
+      - OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://tempo:4317
+      - OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://prometheus:9090/api/v1/otlp/v1/metrics
+      - OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
       - OTEL_METRICS_EXEMPLAR_FILTER=with_sampled_trace
+      - OTEL_SERVICE_NAME=inventory-service
     depends_on:
-      - otel-collector
+      - prometheus
+      - tempo
 
   # Payment Service
   payment-service:
@@ -147,10 +143,14 @@ services:
     ports:
       - "8082:8082"
     environment:
-      - OTEL_EXPORTER_OTLP_ENDPOINT=otel-collector:4317
+      - OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://tempo:4317
+      - OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://prometheus:9090/api/v1/otlp/v1/metrics
+      - OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
       - OTEL_METRICS_EXEMPLAR_FILTER=with_sampled_trace
+      - OTEL_SERVICE_NAME=payment-service
     depends_on:
-      - otel-collector
+      - prometheus
+      - tempo
 
   # Grafana - Visualization & Dashboards (Phase 6)
   grafana:

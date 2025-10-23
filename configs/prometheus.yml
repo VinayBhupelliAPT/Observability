@@ -1,15 +1,14 @@
 # Prometheus Configuration
-# Metrics are pushed via OTel Collector using remote write protocol
+# Metrics are pushed directly via OTLP protocol to Prometheus
 # This enables exemplar support for linking metrics to traces
+# OTLP endpoint: /api/v1/otlp/v1/metrics
+#
+# Note: Resource attribute promotion and OTLP-specific configurations
+# are handled via command-line flags in docker-compose.yml
 
-# This timing not used since metrics are pushed via OTel Collector
 global:
   scrape_interval: 5s # How often to scrape targets
   evaluation_interval: 5s # How often to evaluate rules
-
-# Note: Services send metrics via OTLP to OTel Collector
-# OTel Collector forwards to Prometheus via remote write with exemplars
-# No scrape configs needed for application metrics
 
 scrape_configs:
   # Self-monitoring: scrape Prometheus itself

@@ -893,7 +893,7 @@ http_request_duration_seconds_bucket{le="1.0"}
 
 #### Task 3.6: Understanding Exemplars & Metric-Trace Correlation ⚠️ ARCHITECTURE CHANGE
 
-> **📝 Note**: This section documents an important architecture change made to enable exemplars. The initial plan used Prometheus scraping, but we switched to OTLP push → OTel Collector → Prometheus remote write to properly support metric-trace correlation.
+> **📝 Note**: This section documents an important architecture change made to enable exemplars. The initial plan used Prometheus scraping, but we switched to **direct OTLP push to Prometheus** to properly support metric-trace correlation. No OTel Collector needed!
 
 **What are Exemplars?**
 
@@ -941,9 +941,9 @@ With Exemplars:
      timestamp: 1234567890
    }
    ↓
-5. OTel Collector forwards with exemplar preserved
+5. OTLP HTTP request sent directly to Prometheus
    ↓
-6. Prometheus stores metric + exemplar via remote write
+6. Prometheus stores metric + exemplar via OTLP receiver
    ↓
 7. Grafana queries /api/v1/query_exemplars
    ↓
@@ -972,24 +972,25 @@ With Exemplars:
 **✅ Updated Architecture (Full Exemplar Support):**
 
 ```
-┌──────────┐   OTLP    ┌────────────────┐  Remote Write  ┌────────────┐
-│ Services │──────────→│ OTel Collector │───────────────→│ Prometheus │
-└──────────┘   (push)  └────────────────┘  (with exempl) └────────────┘
-                              ↓                                  ↓
-                       Preserves exemplars              Stores exemplars
-                       in OTLP protocol                 in TSDB
-                                                              ↓
-                                                         ┌─────────┐
-                                                         │ Grafana │
-                                                         └─────────┘
-                                                        Shows dots, links
-                                                        to Tempo traces
+┌──────────┐   OTLP HTTP                       ┌────────────┐
+│ Services │───────────────────────────────────→│ Prometheus │
+└──────────┘   /api/v1/otlp/v1/metrics          │  (OTLP)    │
+                (with exemplars)                └──────┬─────┘
+                                                       ↓
+                                                 Stores exemplars
+                                                 in TSDB
+                                                       ↓
+                                                  ┌─────────┐
+                                                  │ Grafana │
+                                                  └─────────┘
+                                                 Shows dots, links
+                                                 to Tempo traces
 ```
 
 **Why This Works:**
 1. **OTLP Protocol**: Natively supports exemplars (unlike text exposition)
-2. **OTel Collector**: Preserves exemplars when routing metrics
-3. **Remote Write**: Prometheus remote write protocol supports exemplars
+2. **Direct Push**: No intermediate collector needed (simpler architecture)
+3. **Prometheus Native OTLP**: Prometheus v2.47+ has built-in OTLP receiver
 4. **Grafana Integration**: Can query exemplars and link to Tempo
 
 **Code Changes Required:**
@@ -1017,28 +1018,35 @@ func InitMetrics(serviceName, serviceVersion string) error {
 http.Handle("/metrics", promhttp.Handler())  // Expose endpoint for scraping
 ```
 
-**After (OTLP Exporter - With Exemplars):**
+**After (OTLP HTTP Exporter - With Exemplars):**
 ```go
 // services/shared/telemetry/metrics.go
 import (
-    "go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
+    "go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
+    "net/url"
     "time"
 )
 
 func InitMetrics(serviceName, serviceVersion string) error {
-    // Get OTel Collector endpoint
-    endpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
-    if endpoint == "" {
-        endpoint = "localhost:4317"
+    // Get Prometheus OTLP endpoint
+    fullEndpoint := os.Getenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")
+    if fullEndpoint == "" {
+        fullEndpoint = "http://localhost:9090/api/v1/otlp/v1/metrics"
     }
-    
-    // Create OTLP metric exporter (push model)
-    exporter, _ := otlpmetricgrpc.New(
+
+    // Parse URL to extract host and path
+    parsedURL, _ := url.Parse(fullEndpoint)
+    endpoint := parsedURL.Host  // "prometheus:9090"
+    urlPath := parsedURL.Path   // "/api/v1/otlp/v1/metrics"
+
+    // Create OTLP HTTP metric exporter (push model)
+    exporter, _ := otlpmetrichttp.New(
         ctx,
-        otlpmetricgrpc.WithEndpoint(endpoint),
-        otlpmetricgrpc.WithInsecure(),
+        otlpmetrichttp.WithEndpoint(endpoint),
+        otlpmetrichttp.WithURLPath(urlPath),
+        otlpmetrichttp.WithInsecure(),
     )
-    
+
     // MeterProvider with periodic reader (push model)
     MeterProvider = metric.NewMeterProvider(
         metric.WithReader(metric.NewPeriodicReader(exporter,
@@ -1046,60 +1054,12 @@ func InitMetrics(serviceName, serviceVersion string) error {
         )),
         metric.WithResource(resource),
     )
-    
+
     otel.SetMeterProvider(MeterProvider)
     return nil
 }
 
-// NO /metrics endpoint needed - metrics pushed to collector
-```
-
-**OTel Collector Configuration:**
-
-**File**: `configs/otel-collector-config.yml`
-
-```yaml
-receivers:
-  otlp:
-    protocols:
-      grpc:
-        endpoint: "0.0.0.0:4317"
-      http:
-        endpoint: "0.0.0.0:4318"
-
-processors:
-  batch:
-    timeout: 10s
-    send_batch_size: 100
-
-exporters:
-  # Send traces to Tempo
-  otlp:
-    endpoint: tempo:4317
-    tls:
-      insecure: true
-  
-  # Send metrics to Prometheus with exemplars
-  prometheusremotewrite:
-    endpoint: http://prometheus:9090/api/v1/write
-    tls:
-      insecure: true
-  
-  debug:
-    verbosity: normal
-
-service:
-  pipelines:
-    traces:
-      receivers: [otlp]
-      processors: [batch]
-      exporters: [otlp, debug]
-    
-    # NEW: Metrics pipeline
-    metrics:
-      receivers: [otlp]
-      processors: [batch]
-      exporters: [prometheusremotewrite, debug]
+// NO /metrics endpoint needed - metrics pushed directly to Prometheus
 ```
 
 **Prometheus Configuration Changes:**
@@ -1118,12 +1078,13 @@ prometheus:
   command:
     - '--config.file=/etc/prometheus/prometheus.yml'
     - '--storage.tsdb.path=/prometheus'
-    - '--web.enable-remote-write-receiver'    # CRITICAL: Accept metrics via remote write
+    - '--web.enable-otlp-receiver'             # CRITICAL: Enable OTLP HTTP receiver
     - '--enable-feature=exemplar-storage'      # CRITICAL: Store exemplars
+    - '--enable-feature=promql-experimental-functions'  # Enable info() function
     - '--storage.tsdb.retention.time=15d'      # Keep data for 15 days
 ```
 
-**⚠️ Important**: The flag is `--web.enable-remote-write-receiver` (NOT `--enable-feature=remote-write-receiver`)
+**⚠️ Important**: The flag is `--web.enable-otlp-receiver` (Prometheus v2.47+)
 
 **File**: `configs/prometheus.yml`
 
@@ -1145,8 +1106,11 @@ scrape_configs:
 ```yaml
 # docker-compose.yml - For each service
 environment:
-  - OTEL_EXPORTER_OTLP_ENDPOINT=otel-collector:4317
+  - OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://tempo:4317
+  - OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://prometheus:9090/api/v1/otlp/v1/metrics
+  - OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
   - OTEL_METRICS_EXEMPLAR_FILTER=with_sampled_trace  # Only attach when trace is sampled
+  - OTEL_SERVICE_NAME=<service-name>
 ```
 
 **Recording Metrics with Span Context - THE CRITICAL PART:**
@@ -1657,9 +1621,9 @@ Store and query distributed traces using Tempo, replacing stdout exporter with p
 
 **Architecture:**
 ```
-Your Services → OTLP Exporter → OpenTelemetry Collector → Tempo → Grafana (Phase 6)
-     ↓              ↓                    ↓                  ↓
-   Traces      gRPC/HTTP          Receives & Routes    Stores Traces
+Your Services → OTLP Exporter → Tempo → Grafana (Phase 6)
+     ↓              ↓              ↓          ↓
+   Traces       gRPC/HTTP    Stores Traces  Visualize
 ```
 
 ---
@@ -1683,18 +1647,19 @@ Your Services → OTLP Exporter → OpenTelemetry Collector → Tempo → Grafan
 - Works with any OTLP-compatible backend (Tempo, Jaeger, etc.)
 - Used for traces, metrics, and logs
 
-**3. What is OpenTelemetry Collector?**
+**3. Direct OTLP Ingestion (No Collector Needed)**
 
-Think of it as a **"telemetry router"**:
-- **Receives** telemetry from services (via OTLP)
-- **Processes** data (sampling, filtering, batching)
-- **Exports** to multiple backends (Tempo, Prometheus, etc.)
+Modern observability backends support **direct OTLP ingestion**:
+- **Tempo**: Native OTLP gRPC receiver (port 4317)
+- **Prometheus**: Built-in OTLP HTTP receiver (v2.47+)
+- **Simpler**: Fewer components to manage
+- **Faster**: Direct connection, no intermediate hop
 
-**Why use a Collector instead of direct export?**
-- Decouples services from backends (change Tempo → Jaeger without code changes)
-- Centralized configuration
-- Reduces load on services (buffering, batching)
-- Can send same data to multiple backends
+**Why direct ingestion?**
+- Native OTLP support in modern backends
+- Reduced complexity and latency
+- Fewer points of failure
+- Still preserves exemplars for metric-trace correlation
 
 **4. What is Tempo?**
 
@@ -1718,7 +1683,7 @@ go get go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc
 **What this package does:**
 - Exports traces using OTLP protocol over gRPC
 - Replaces `stdouttrace` exporter from Phase 2
-- Connects to OpenTelemetry Collector (port 4317)
+- Connects directly to Tempo (port 4317)
 
 **Import path:**
 ```go
@@ -1736,8 +1701,8 @@ import "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 | Before (Phase 2) | After (Phase 4) |
 |-----------------|----------------|
 | `stdouttrace.New()` | `otlptracegrpc.New()` |
-| Prints to console | Sends to Collector via gRPC |
-| No configuration needed | Requires Collector endpoint |
+| Prints to console | Sends to Tempo via gRPC |
+| No configuration needed | Requires Tempo endpoint |
 
 **Code Pattern:**
 
@@ -1839,100 +1804,44 @@ Service → Span → OTLP Exporter → Collector → Tempo → Storage
 
 ---
 
-#### Task 4.4: Add OpenTelemetry Collector
+#### Task 4.4: Configure Direct OTLP Ingestion to Tempo
+
+**No OpenTelemetry Collector needed!** Services send directly to Tempo.
 
 **Updates**: `docker-compose.yml`
 
-**Add Collector Service:**
+**Tempo Configuration (expose OTLP port):**
 ```yaml
-otel-collector:
-  image: otel/opentelemetry-collector-contrib:latest
-  container_name: observability-otel-collector
-  command: ["--config=/etc/otel-collector-config.yml"]
-  volumes:
-    - ./configs/otel-collector-config.yml:/etc/otel-collector-config.yml
+tempo:
+  image: grafana/tempo:latest
   ports:
-    - "4317:4317"   # OTLP gRPC receiver (services on host send here)
-    - "4318:4318"   # OTLP HTTP receiver (alternative)
-    - "8888:8888"   # Collector metrics (for monitoring the collector itself)
-  networks:
-    - observability-network
-  depends_on:
-    - tempo
+    - "3200:3200"   # Tempo HTTP (query API)
+    - "4317:4317"   # OTLP gRPC receiver (services send here directly)
 ```
 
-**Important Port Configuration:**
-- **Collector exposes 4317 to host** → Your services use `localhost:4317`
-- **Tempo does NOT expose 4317 to host** → Only Collector uses `tempo:4317` via Docker network
-
-**New File**: `configs/otel-collector-config.yml`
-
+**Service Environment Variables:**
 ```yaml
-# OpenTelemetry Collector Configuration
-# This collector receives traces from services and sends to Tempo
-
-receivers:
-  # OTLP receiver - accepts traces from services
-  otlp:
-    protocols:
-      grpc:
-        endpoint: "0.0.0.0:4317"  # Services send traces here
-      http:
-        endpoint: "0.0.0.0:4318"  # Alternative HTTP endpoint
-
-processors:
-  # Batch processor - groups spans for efficiency
-  batch:
-    timeout: 10s
-    send_batch_size: 100
-
-  # Memory limiter - prevent OOM
-  memory_limiter:
-    check_interval: 1s
-    limit_mib: 512
-
-exporters:
-  # Export traces to Tempo
-  otlp:
-    endpoint: tempo:4317
-    tls:
-      insecure: true  # No TLS for local Docker network
-
-  # Debug: Print traces to collector logs (optional, for learning)
-  logging:
-    loglevel: debug
-
-service:
-  pipelines:
-    traces:
-      receivers: [otlp]                          # Receive from services
-      processors: [memory_limiter, batch]        # Process spans
-      exporters: [otlp, logging]                 # Send to Tempo + console
+# Example for api-service
+environment:
+  - OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://tempo:4317
 ```
 
-**Configuration Breakdown:**
-
-| Section | Purpose | Key Settings |
-|---------|---------|--------------|
-| **receivers** | How telemetry enters the Collector | `otlp` on ports 4317 (gRPC) and 4318 (HTTP) |
-| **processors** | Transform/filter data | `batch` (efficiency), `memory_limiter` (safety) |
-| **exporters** | Where to send data | `otlp` (to Tempo), `logging` (debug) |
-| **service.pipelines** | Connect receivers → processors → exporters | Defines data flow |
-
-**Data Flow:**
+**Simplified Data Flow:**
 ```
 Your Service (port 8080)
      ↓
 OTLP Exporter (in Go code)
      ↓
-Collector Receiver (port 4317)
-     ↓
-Processors (batch, memory_limiter)
-     ↓
-Exporters (Tempo, logging)
+Tempo OTLP Receiver (port 4317)
      ↓
 Tempo Storage
 ```
+
+**Benefits:**
+- Simpler architecture (one less service)
+- Reduced latency (direct connection)
+- Fewer points of failure
+- Native OTLP support in Tempo
 
 ---
 
@@ -1960,11 +1869,11 @@ volumes:
     name: tempo-data
 ```
 
-**Why Tempo's 4317 is NOT Exposed:**
-- Services (on host) → `localhost:4317` → **Collector**
-- Collector (in Docker) → `tempo:4317` → **Tempo** (internal network)
-- This prevents services from bypassing the Collector
-- Collector can batch, process, and route traces efficiently
+**Why Tempo's 4317 IS Exposed:**
+- Services send directly to Tempo via OTLP gRPC
+- No intermediate collector needed
+- Simpler architecture with fewer components
+- Tempo handles batching and storage efficiently
 
 **New File**: `configs/tempo.yml`
 
@@ -2053,16 +1962,16 @@ if err := telemetry.InitTracing("api-service", "1.0.0"); err != nil {
 
 **Step 1: Start Infrastructure**
 ```bash
-docker-compose up -d tempo otel-collector
+docker-compose up -d tempo prometheus
 ```
 
 **Step 2: Verify Services Running**
 ```bash
-docker ps | grep -E "tempo|otel-collector"
+docker ps | grep -E "tempo|prometheus"
 
 # Should see:
 # observability-tempo
-# observability-otel-collector
+# observability-prometheus
 ```
 
 **Step 3: Start Your Services**
@@ -2088,13 +1997,14 @@ curl -X POST http://localhost:8080/orders \
   }'
 ```
 
-**Step 5: Check Collector Logs (Debug)**
+**Step 5: Check Service Logs (Debug)**
 ```bash
-docker logs observability-otel-collector | tail -20
+# Check that traces are being exported
+docker-compose logs api-service | grep -i trace
 
 # Look for:
-# "Trace received"
-# "Exporting trace to tempo"
+# "Tracing initialized"
+# "Traces will be sent directly to Tempo"
 ```
 
 **Step 6: Query Tempo API (Find Trace)**
